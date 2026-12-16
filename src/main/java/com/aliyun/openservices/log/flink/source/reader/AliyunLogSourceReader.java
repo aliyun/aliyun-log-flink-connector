@@ -165,14 +165,14 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
 
         // Cache checkpoints by checkpointId for ON_CHECKPOINTS mode
         if (checkpointMode == CheckpointMode.ON_CHECKPOINTS && !checkpointMap.isEmpty()) {
-            pendingCheckpoints.put(checkpointId, checkpointMap);
-            // Clean up old checkpoints to prevent memory leaks (keep only last 10)
-            if (pendingCheckpoints.size() > 10) {
-                Long oldestCheckpointId = pendingCheckpoints.keySet().stream()
-                        .min(Long::compareTo)
-                        .orElse(null);
-                pendingCheckpoints.remove(oldestCheckpointId);
-                LOG.debug("Removed old checkpoint {} from cache to prevent memory leak", oldestCheckpointId);
+            synchronized (pendingCheckpoints) {
+                pendingCheckpoints.put(checkpointId, checkpointMap);
+                // Clean up old checkpoints to prevent memory leaks (keep only last 10)
+                while (pendingCheckpoints.size() > 10) {
+                    Long oldestCheckpointId = pendingCheckpoints.firstKey();
+                    pendingCheckpoints.remove(oldestCheckpointId);
+                    LOG.debug("Removed old checkpoint {} from cache to prevent memory leak", oldestCheckpointId);
+                }
             }
             LOG.debug("Cached {} checkpoints for checkpoint {}", checkpointMap.size(), checkpointId);
         }
@@ -190,7 +190,10 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
             LOG.debug("No consumer group configured, skipping checkpoint commit for checkpoint {}", checkpointId);
             return;
         }
-        Map<AliyunLogSourceSplit, String> checkpointMap = pendingCheckpoints.remove(checkpointId);
+        Map<AliyunLogSourceSplit, String> checkpointMap;
+        synchronized (pendingCheckpoints) {
+            checkpointMap = pendingCheckpoints.remove(checkpointId);
+        }
         if (checkpointMap == null || checkpointMap.isEmpty()) {
             LOG.debug("No cached checkpoints found for checkpoint {}", checkpointId);
             return;
@@ -210,16 +213,21 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
         });
     }
 
-    private void removeAllOffsetsToCommitUpToCheckpoint(long checkpointId) {
-        while (!pendingCheckpoints.isEmpty() && pendingCheckpoints.firstKey() <= checkpointId) {
-            pendingCheckpoints.remove(pendingCheckpoints.firstKey());
+    void removeAllOffsetsToCommitUpToCheckpoint(long checkpointId) {
+        synchronized (pendingCheckpoints) {
+            while (!pendingCheckpoints.isEmpty() && pendingCheckpoints.firstKey() <= checkpointId) {
+                pendingCheckpoints.remove(pendingCheckpoints.firstKey());
+            }
         }
     }
 
     @Override
     public void notifyCheckpointAborted(long checkpointId) throws Exception {
         // Remove aborted checkpoint from cache
-        Map<AliyunLogSourceSplit, String> removed = pendingCheckpoints.remove(checkpointId);
+        Map<AliyunLogSourceSplit, String> removed;
+        synchronized (pendingCheckpoints) {
+            removed = pendingCheckpoints.remove(checkpointId);
+        }
         if (removed != null) {
             LOG.debug("Removed aborted checkpoint {} from cache ({} checkpoints)", checkpointId, removed.size());
         }
@@ -232,7 +240,9 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
         if (checkpointCommitter != null) {
             checkpointCommitter.cancel();
         }
-        pendingCheckpoints.clear();
+        synchronized (pendingCheckpoints) {
+            pendingCheckpoints.clear();
+        }
         logClient.close();
     }
 }
