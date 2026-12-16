@@ -182,6 +182,8 @@ public class AliyunLogSourceFetcherManager extends SplitFetcherManager<PullLogsR
                         // No-op
                     }
                 });
+        // SplitFetcher.enqueueTask does not wake an in-flight FetchTask, so wake the reader explicitly
+        reader.wakeUp();
     }
 
     @Override

@@ -17,6 +17,9 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.*;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -38,6 +41,7 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
     private String currentCursor;
     private volatile String readOnlySplitId;
     private volatile boolean running = true;
+    private final BlockingQueue<Boolean> wakeupSignal = new ArrayBlockingQueue<>(1);
     private final AliyunLogSourceReaderMetrics sourceReaderMetrics;
 
     public AliyunLogSplitReader(
@@ -89,11 +93,11 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
                         activeSplit.splitId(), reachedStopCursor, reachedReadOnlyEnd, readOnlyNoProgress);
             }
 
-            // Adjust fetch frequency
+            // Adjust fetch frequency (interruptible by wakeUp())
             long sleepTime = calculateSleepTime(result.getRawSize());
             if (!isFinished && sleepTime > 0 && result.getCount() == 0) {
                 try {
-                    Thread.sleep(sleepTime);
+                    wakeupSignal.poll(sleepTime, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     running = false;
@@ -120,6 +124,8 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
                 sourceReaderMetrics.recordFetchEventTimeLag(System.currentTimeMillis() - result.getCursorTime());
             }
             if (result.getCount() > 0) {
+                // Returning control to SplitFetcher now; clear any stale wakeup token from before/during pullLogs
+                wakeupSignal.poll();
                 return new AliyunLogRecordsWithSplitIds(
                         Collections.singletonList(new RecordWithSplitId<>(result, activeSplit.splitId())),
                         Collections.emptySet());
@@ -176,12 +182,13 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
 
     @Override
     public void wakeUp() {
-        // No-op, fetch() will be called again
+        wakeupSignal.offer(Boolean.TRUE);
     }
 
     @Override
     public void close() throws IOException {
         running = false;
+        wakeUp();
         activeSplit = null;
         currentCursor = null;
     }
