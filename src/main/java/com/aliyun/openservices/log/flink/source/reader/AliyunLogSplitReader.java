@@ -143,8 +143,14 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
             SplitsAddition<AliyunLogSourceSplit> addition = (SplitsAddition<AliyunLogSourceSplit>) splitsChange;
             List<AliyunLogSourceSplit> splits = addition.splits();
             if (!splits.isEmpty()) {
+                AliyunLogSourceSplit incoming = splits.get(0);
+                if (activeSplit != null && activeSplit.splitId().equals(incoming.splitId())) {
+                    LOG.warn("Ignoring duplicate split assignment for already active split {}, keeping cursor {} instead of {}",
+                            activeSplit.splitId(), activeSplit.getNextCursor(), incoming.getNextCursor());
+                    return;
+                }
                 // This reader handles only one split - take the first one
-                activeSplit = splits.get(0);
+                activeSplit = incoming;
                 LOG.debug("Assigned split {} to reader", activeSplit.splitId());
                 if (splits.size() > 1) {
                     LOG.warn("Multiple splits provided to single-split reader, only using first: {}",

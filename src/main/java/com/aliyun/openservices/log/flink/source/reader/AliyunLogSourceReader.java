@@ -40,6 +40,7 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
     // Cache checkpoints by checkpointId for synchronous commit
     // Map: checkpointId -> Map of split to cursor
     private final SortedMap<Long, Map<AliyunLogSourceSplit, String>> pendingCheckpoints;
+    private final Set<String> activeSplitIds = new HashSet<>();
 
     private final AliyunLogSourceFetcherManager aliyunLogFetcherManager;
 
@@ -77,7 +78,27 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
     }
 
     @Override
+    public void addSplits(List<AliyunLogSourceSplit> splits) {
+        if (splits == null || splits.isEmpty()) {
+            return;
+        }
+        List<AliyunLogSourceSplit> newSplits = new ArrayList<>(splits.size());
+        for (AliyunLogSourceSplit split : splits) {
+            if (activeSplitIds.add(split.splitId())) {
+                newSplits.add(split);
+            } else {
+                LOG.warn("Ignoring duplicate split assignment for already active split {} (incoming cursor={})",
+                        split.splitId(), split.getNextCursor());
+            }
+        }
+        if (!newSplits.isEmpty()) {
+            super.addSplits(newSplits);
+        }
+    }
+
+    @Override
     protected void onSplitFinished(Map<String, AliyunLogSourceSplitState> finishedSplitIds) {
+        activeSplitIds.removeAll(finishedSplitIds.keySet());
         LOG.info("Finished splits: {}", finishedSplitIds.keySet());
     }
 
