@@ -87,7 +87,7 @@ DataStream<MyRecord> stream = env.fromSource(
 
 - **仅支持历史时间**：`stop.time` 必须是正的 Unix 秒级时间戳且不能大于当前时间（`<= now`）；若配置了未来时间，作业构建/启动阶段会直接抛出 `IllegalArgumentException`（因为 SLS `GetCursor(shard, timestamp)` 对未来时间只返回当前末尾游标，且无法预知未来可能分裂出的新 shard）。
 - **分片发现与自动结束**：有界模式下只在启动时执行一次分片发现（不再周期性轮询新分片），为所有已注册的 Reader 下发分片并发送 `NoMoreSplits` 信号；当每个 shard 都消费到对应 `stopCursor` 后，Source 算子与 Flink 作业会自动正常进入 `FINISHED` 状态，也可直接用于 Flink Batch / SQL 批处理模式。
-- **起始位置建议**：建议配合 `earliest` 或小于等于 `stop.time` 的历史秒级时间戳作为起始位置使用；若起始时间戳大于 `stop.time`，启动校验会直接报错。
+- **起始位置建议**：建议配合 `earliest` 或小于等于 `stop.time` 的历史秒级时间戳作为起始位置使用；若配置为 `latest` 或起始时间戳大于 `stop.time`，构建/启动校验会直接报错。
 
 ### 动态凭证
 

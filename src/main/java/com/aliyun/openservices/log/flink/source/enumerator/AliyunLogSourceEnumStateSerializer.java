@@ -92,11 +92,11 @@ public class AliyunLogSourceEnumStateSerializer implements SimpleVersionedSerial
              DataInputStream in = new DataInputStream(bais)) {
             int splitVersion = in.readInt();
 
-            int assignedGroupCount = in.readInt();
+            int assignedGroupCount = readNonNegativeInt(in, "assignedGroupCount");
             Map<Integer, Set<AliyunLogSourceSplit>> assignedSplits = new HashMap<>(assignedGroupCount);
             for (int i = 0; i < assignedGroupCount; i++) {
                 int readerId = in.readInt();
-                int splitCount = in.readInt();
+                int splitCount = readNonNegativeInt(in, "splitCount");
                 Set<AliyunLogSourceSplit> splits = new HashSet<>(splitCount);
                 for (int j = 0; j < splitCount; j++) {
                     byte[] splitBytes = readBytes(in);
@@ -105,7 +105,7 @@ public class AliyunLogSourceEnumStateSerializer implements SimpleVersionedSerial
                 assignedSplits.put(readerId, splits);
             }
 
-            int pendingCount = in.readInt();
+            int pendingCount = readNonNegativeInt(in, "pendingCount");
             Map<String, AliyunLogSourceSplit> pendingSplits = new HashMap<>(pendingCount);
             for (int i = 0; i < pendingCount; i++) {
                 String splitId = AliyunLogSourceSplitSerializer.readNullableString(in);
@@ -117,8 +117,16 @@ public class AliyunLogSourceEnumStateSerializer implements SimpleVersionedSerial
         }
     }
 
+    private static int readNonNegativeInt(DataInputStream in, String fieldName) throws IOException {
+        int value = in.readInt();
+        if (value < 0) {
+            throw new IOException("Corrupt serialized " + fieldName + ": " + value);
+        }
+        return value;
+    }
+
     private static byte[] readBytes(DataInputStream in) throws IOException {
-        int len = in.readInt();
+        int len = readNonNegativeInt(in, "splitByteLength");
         byte[] bytes = new byte[len];
         in.readFully(bytes);
         return bytes;

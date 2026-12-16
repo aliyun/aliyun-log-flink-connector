@@ -190,6 +190,7 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
 
     public void markAsReadOnly(String splitId) {
         this.readOnlySplitId = splitId;
+        wakeUp();
     }
 
     @Override

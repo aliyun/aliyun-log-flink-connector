@@ -95,8 +95,11 @@ public class AliyunLogSourceSplitSerializer implements SimpleVersionedSerializer
 
     public static String readNullableString(DataInputStream in) throws IOException {
         int length = in.readInt();
-        if (length < 0) {
+        if (length == -1) {
             return null;
+        }
+        if (length < 0) {
+            throw new IOException("Corrupt serialized string length: " + length);
         }
         byte[] bytes = new byte[length];
         in.readFully(bytes);

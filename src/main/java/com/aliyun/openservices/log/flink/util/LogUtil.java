@@ -2,6 +2,7 @@ package com.aliyun.openservices.log.flink.util;
 
 import com.aliyun.openservices.log.flink.ConfigConstants;
 import com.aliyun.openservices.log.flink.model.CheckpointMode;
+import com.aliyun.openservices.log.flink.source.StartingPosition;
 import com.aliyun.openservices.log.http.signer.SignVersion;
 import com.aliyun.openservices.log.util.Args;
 import com.aliyun.openservices.log.util.NetworkUtils;
@@ -53,9 +54,11 @@ public final class LogUtil {
     }
 
     /**
-     * Parses and validates {@link ConfigConstants#STOP_TIME}.
+     * Parses and validates {@link ConfigConstants#STOP_TIME} and checks compatibility with
+     * {@link ConfigConstants#LOG_CONSUMER_BEGIN_POSITION}.
      *
-     * <p>Bounded consumption only supports historical Unix timestamps in seconds (<= current time).
+     * <p>Bounded consumption only supports historical Unix timestamps in seconds (<= current time),
+     * and cannot be combined with {@link StartingPosition#LATEST} or a starting timestamp after {@code stop.time}.
      *
      * @param properties connector configuration properties
      * @return validated stop time in Unix seconds, or {@code null} when unbounded
@@ -64,9 +67,35 @@ public final class LogUtil {
         if (properties == null) {
             return null;
         }
-        return parseAndValidateStopTime(
+        Integer stopTimeSec = parseAndValidateStopTime(
                 properties.getProperty(ConfigConstants.STOP_TIME),
                 System.currentTimeMillis() / 1000L);
+        if (stopTimeSec == null) {
+            return null;
+        }
+        String beginPosStr = properties.getProperty(
+                ConfigConstants.LOG_CONSUMER_BEGIN_POSITION, Consts.LOG_BEGIN_CURSOR);
+        StartingPosition startingPosition = StartingPosition.fromString(beginPosStr);
+        if (startingPosition == StartingPosition.LATEST) {
+            throw new IllegalArgumentException(
+                    "StartingPosition.LATEST cannot be used with bounded " + ConfigConstants.STOP_TIME
+                            + " (" + stopTimeSec + "). Use EARLIEST, CHECKPOINT, or a historical timestamp <= "
+                            + ConfigConstants.STOP_TIME + ".");
+        }
+        if (startingPosition == StartingPosition.TIMESTAMP) {
+            int startTimeSec;
+            try {
+                startTimeSec = Integer.parseInt(beginPosStr.trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Invalid starting timestamp: " + beginPosStr, e);
+            }
+            if (startTimeSec > stopTimeSec) {
+                throw new IllegalArgumentException(
+                        "Starting timestamp (" + startTimeSec + ") must not be greater than "
+                                + ConfigConstants.STOP_TIME + " (" + stopTimeSec + ").");
+            }
+        }
+        return stopTimeSec;
     }
 
     public static Integer parseAndValidateStopTime(String stopTime, long nowSeconds) {

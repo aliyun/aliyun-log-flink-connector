@@ -287,6 +287,38 @@ public class AliyunLogSourceEnumeratorTest {
         } catch (IllegalArgumentException expected) {
             assertTrue(expected.getMessage().contains("historical"));
         }
+
+        // StartingPosition.LATEST cannot be combined with bounded stop.time
+        try {
+            AliyunLogSource.<String>builder()
+                    .setProject("test-project")
+                    .setLogStore("test-store")
+                    .setEndpoint("cn-hangzhou.log.aliyuncs.com")
+                    .setCredentials("ak", "sk")
+                    .setStartingPosition(com.aliyun.openservices.log.flink.source.StartingPosition.LATEST)
+                    .setStopTime(historicalStopTime)
+                    .setDeserializer(new NoOpDeserializer())
+                    .build();
+            org.junit.Assert.fail("Expected IllegalArgumentException for LATEST + stop.time");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("LATEST"));
+        }
+
+        // Starting timestamp > stop.time must fail fast at build() time
+        try {
+            AliyunLogSource.<String>builder()
+                    .setProject("test-project")
+                    .setLogStore("test-store")
+                    .setEndpoint("cn-hangzhou.log.aliyuncs.com")
+                    .setCredentials("ak", "sk")
+                    .setStartingPosition(String.valueOf(historicalStopTime + 60))
+                    .setStopTime(historicalStopTime)
+                    .setDeserializer(new NoOpDeserializer())
+                    .build();
+            org.junit.Assert.fail("Expected IllegalArgumentException for start > stop.time");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("stop.time"));
+        }
     }
 
     @Test(expected = IllegalArgumentException.class)

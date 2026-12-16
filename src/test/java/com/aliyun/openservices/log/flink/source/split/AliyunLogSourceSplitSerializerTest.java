@@ -87,4 +87,10 @@ public class AliyunLogSourceSplitSerializerTest {
     public void testUnsupportedVersionThrowsIOException() throws Exception {
         new AliyunLogSourceSplitSerializer().deserialize(99, new byte[0]);
     }
+
+    @Test(expected = IOException.class)
+    public void testCorruptNegativeStringLengthThrowsIOException() throws Exception {
+        byte[] corrupt = new byte[]{(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFE}; // -2
+        new AliyunLogSourceSplitSerializer().deserialize(2, corrupt);
+    }
 }

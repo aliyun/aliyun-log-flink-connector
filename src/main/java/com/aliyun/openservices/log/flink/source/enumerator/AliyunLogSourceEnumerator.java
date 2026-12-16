@@ -109,19 +109,6 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
         this.discoveryIntervalMs = LogUtil.getDiscoveryIntervalMs(configProps);
         this.stopTimeSec = LogUtil.parseAndValidateStopTime(configProps);
         this.bounded = this.stopTimeSec != null;
-        if (this.bounded && this.startingPosition == StartingPosition.TIMESTAMP && this.timestampPosition != null) {
-            int startTimeSec;
-            try {
-                startTimeSec = Integer.parseInt(this.timestampPosition);
-            } catch (NumberFormatException e) {
-                throw new IllegalArgumentException("Invalid timestamp position: " + this.timestampPosition, e);
-            }
-            if (startTimeSec > this.stopTimeSec) {
-                throw new IllegalArgumentException(
-                        "Starting timestamp (" + startTimeSec + ") must not be greater than "
-                                + ConfigConstants.STOP_TIME + " (" + this.stopTimeSec + ").");
-            }
-        }
 
         // Restore state from checkpoint if available
         if (checkpoint != null) {
