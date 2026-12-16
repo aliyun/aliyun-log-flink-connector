@@ -12,7 +12,10 @@ import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Properties;
 
 import static org.junit.Assert.assertEquals;
@@ -87,5 +90,39 @@ public class AliyunLogSplitReaderTest {
         Field activeSplitField = AliyunLogSplitReader.class.getDeclaredField("activeSplit");
         activeSplitField.setAccessible(true);
         assertNull(activeSplitField.get(reader));
+    }
+
+    @Test
+    public void testFetchAdvancesInternalCursorWithoutMutatingPassedSplit() throws Exception {
+        List<String> requestedCursors = new ArrayList<>();
+        LogClientProxy fakeClient = new LogClientProxy(
+                "cn-hangzhou.log.aliyuncs.com", "ak", "sk", "test",
+                RetryPolicy.builder().build(), new MemoryLimiter(new Properties()), new ClientConfiguration()) {
+            @Override
+            public PullLogsResult pullLogs(String project, String logstore, int shard, String cursor, String stopCursor, int count) {
+                requestedCursors.add(cursor);
+                String next = "cursor-0".equals(cursor) ? "cursor-1" : "cursor-2";
+                return new PullLogsResult(Collections.emptyList(), shard, cursor, next, cursor, 128, 1, 0L);
+            }
+        };
+
+        AliyunLogSplitReader reader = new AliyunLogSplitReader(
+                fakeClient, "test-project", null, new Properties(), null);
+
+        AliyunLogSourceSplit split = new AliyunLogSourceSplit(
+                new LogstoreShardMeta("test-store", 0, "readwrite"), "cursor-0", null);
+        reader.handleSplitsChanges(new SplitsAddition<>(Collections.singletonList(split)));
+
+        RecordsWithSplitIds<PullLogsResult> first = reader.fetch();
+        assertEquals("test-store$0", first.nextSplit());
+        assertEquals("cursor-1", first.nextRecordFromSplit().getNextCursor());
+
+        RecordsWithSplitIds<PullLogsResult> second = reader.fetch();
+        assertEquals("test-store$0", second.nextSplit());
+        assertEquals("cursor-2", second.nextRecordFromSplit().getNextCursor());
+
+        assertEquals(Arrays.asList("cursor-0", "cursor-1"), requestedCursors);
+        // The shared AliyunLogSourceSplit passed in must remain unmodified
+        assertEquals("cursor-0", split.getNextCursor());
     }
 }
