@@ -15,6 +15,7 @@ import org.apache.flink.connector.base.source.reader.fetcher.SplitFetcher;
 import org.apache.flink.connector.base.source.reader.fetcher.SplitFetcherTask;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -64,6 +65,33 @@ public class AliyunLogSourceFetcherManager extends SplitFetcherManager<PullLogsR
                 fetcher.removeSplits(Collections.singletonList(split));
                 splitsToFetcherMap.remove(split.splitId());
             });
+        }
+    }
+
+    /**
+     * Notify the reader handling the given split that its shard has become read-only.
+     */
+    public void markSplitAsReadOnly(String splitId) {
+        Integer fetcherId = this.splitsToFetcherMap.get(splitId);
+        if (fetcherId == null) {
+            return;
+        }
+        SplitFetcher<PullLogsResult, AliyunLogSourceSplit> fetcher = this.fetchers.get(fetcherId);
+        if (fetcher != null) {
+            AliyunLogSplitReader reader = (AliyunLogSplitReader) fetcher.getSplitReader();
+            reader.markAsReadOnly(splitId);
+        }
+    }
+
+    /**
+     * Clean up split-to-fetcher mappings after splits have finished.
+     */
+    public void onSplitsFinished(Collection<String> finishedSplitIds) {
+        if (finishedSplitIds == null || finishedSplitIds.isEmpty()) {
+            return;
+        }
+        for (String splitId : finishedSplitIds) {
+            this.splitsToFetcherMap.remove(splitId);
         }
     }
 

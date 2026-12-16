@@ -3,9 +3,11 @@ package com.aliyun.openservices.log.flink.source.reader;
 import com.aliyun.openservices.log.flink.ConfigConstants;
 import com.aliyun.openservices.log.flink.model.CheckpointCommitter;
 import com.aliyun.openservices.log.flink.model.CheckpointMode;
+import com.aliyun.openservices.log.flink.model.LogstoreShardMeta;
 import com.aliyun.openservices.log.flink.model.PullLogsResult;
 import com.aliyun.openservices.log.flink.source.StartingPosition;
 import com.aliyun.openservices.log.flink.source.deserialization.AliyunLogDeserializationSchema;
+import com.aliyun.openservices.log.flink.source.event.ShardReadOnlyEvent;
 import com.aliyun.openservices.log.flink.source.reader.fetcher.AliyunLogSourceFetcherManager;
 import com.aliyun.openservices.log.flink.source.split.AliyunLogSourceSplit;
 import com.aliyun.openservices.log.flink.source.split.AliyunLogSourceSplitState;
@@ -13,6 +15,7 @@ import com.aliyun.openservices.log.flink.util.Consts;
 import com.aliyun.openservices.log.flink.util.LogClientProxy;
 import com.aliyun.openservices.log.flink.util.LogUtil;
 import org.apache.flink.api.common.state.CheckpointListener;
+import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
@@ -41,6 +44,7 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
     // Map: checkpointId -> Map of split to cursor
     private final SortedMap<Long, Map<AliyunLogSourceSplit, String>> pendingCheckpoints;
     private final Set<String> activeSplitIds = new HashSet<>();
+    private final Set<String> readOnlySplitIds = new HashSet<>();
 
     private final AliyunLogSourceFetcherManager aliyunLogFetcherManager;
 
@@ -97,8 +101,24 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
     }
 
     @Override
+    public void handleSourceEvents(SourceEvent sourceEvent) {
+        if (sourceEvent instanceof ShardReadOnlyEvent) {
+            ShardReadOnlyEvent event = (ShardReadOnlyEvent) sourceEvent;
+            for (String splitId : event.getReadOnlySplitIds()) {
+                if (activeSplitIds.contains(splitId)) {
+                    LOG.info("Marking active split {} as read-only", splitId);
+                    readOnlySplitIds.add(splitId);
+                    aliyunLogFetcherManager.markSplitAsReadOnly(splitId);
+                }
+            }
+        }
+    }
+
+    @Override
     protected void onSplitFinished(Map<String, AliyunLogSourceSplitState> finishedSplitIds) {
         activeSplitIds.removeAll(finishedSplitIds.keySet());
+        readOnlySplitIds.removeAll(finishedSplitIds.keySet());
+        aliyunLogFetcherManager.onSplitsFinished(finishedSplitIds.keySet());
         LOG.info("Finished splits: {}", finishedSplitIds.keySet());
     }
 
@@ -109,7 +129,16 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
 
     @Override
     protected AliyunLogSourceSplit toSplitType(String splitId, AliyunLogSourceSplitState splitState) {
-        return splitState.getAliyunLogSourceSplit();
+        AliyunLogSourceSplit split = splitState.getAliyunLogSourceSplit();
+        if (!split.isReadOnly() && readOnlySplitIds.contains(splitId)) {
+            LogstoreShardMeta updatedMeta = new LogstoreShardMeta(
+                    split.getShardMeta().getLogstore(),
+                    split.getShardMeta().getShardId(),
+                    Consts.READONLY_SHARD_STATUS);
+            updatedMeta.setEndCursor(split.getShardMeta().getEndCursor());
+            return new AliyunLogSourceSplit(updatedMeta, split.getNextCursor(), split.getStopCursor());
+        }
+        return split;
     }
 
     @Override
