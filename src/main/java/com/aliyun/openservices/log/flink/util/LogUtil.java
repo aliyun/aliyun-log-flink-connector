@@ -52,6 +52,49 @@ public final class LogUtil {
         return val != null && !val.isEmpty() ? val : Consts.LOG_BEGIN_CURSOR;
     }
 
+    /**
+     * Parses and validates {@link ConfigConstants#STOP_TIME}.
+     *
+     * <p>Bounded consumption only supports historical Unix timestamps in seconds (<= current time).
+     *
+     * @param properties connector configuration properties
+     * @return validated stop time in Unix seconds, or {@code null} when unbounded
+     */
+    public static Integer parseAndValidateStopTime(Properties properties) {
+        if (properties == null) {
+            return null;
+        }
+        return parseAndValidateStopTime(
+                properties.getProperty(ConfigConstants.STOP_TIME),
+                System.currentTimeMillis() / 1000L);
+    }
+
+    public static Integer parseAndValidateStopTime(String stopTime, long nowSeconds) {
+        if (stopTime == null || stopTime.trim().isEmpty()) {
+            return null;
+        }
+        int stopTimeSec;
+        try {
+            stopTimeSec = Integer.parseInt(stopTime.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "Invalid " + ConfigConstants.STOP_TIME + ": " + stopTime
+                            + ". Expected a historical Unix timestamp in seconds.", e);
+        }
+        if (stopTimeSec <= 0) {
+            throw new IllegalArgumentException(
+                    "Invalid " + ConfigConstants.STOP_TIME + ": " + stopTime
+                            + ". Expected a positive historical Unix timestamp in seconds.");
+        }
+        if (stopTimeSec > nowSeconds) {
+            throw new IllegalArgumentException(
+                    "Invalid " + ConfigConstants.STOP_TIME + ": " + stopTime
+                            + ". Bounded consumption only supports historical Unix timestamps in seconds (<= "
+                            + nowSeconds + ").");
+        }
+        return stopTimeSec;
+    }
+
     public static SignVersion parseSignVersion(String signVersion) {
         for (SignVersion version : SignVersion.values()) {
             if (version.name().equalsIgnoreCase(signVersion)) {

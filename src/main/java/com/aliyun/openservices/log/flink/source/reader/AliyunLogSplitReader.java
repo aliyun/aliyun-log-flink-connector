@@ -70,6 +70,18 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
             String cursor = currentCursor;
             String stopCursor = activeSplit.getStopCursor();
 
+            if (stopCursor != null && stopCursor.equals(cursor)) {
+                String finishedSplitId = activeSplit.splitId();
+                LOG.info("Split {} already at stopCursor {}, marking as finished", finishedSplitId, stopCursor);
+                activeSplit = null;
+                currentCursor = null;
+                if (sourceReaderMetrics != null) {
+                    sourceReaderMetrics.recordFetchEventTimeLag(TimestampAssigner.NO_TIMESTAMP);
+                }
+                return new AliyunLogRecordsWithSplitIds(Collections.emptyList(),
+                        Collections.singleton(finishedSplitId));
+            }
+
             PullLogsResult result = logClient.pullLogs(
                     project, logstore, shardId, cursor, stopCursor, fetchSize);
 

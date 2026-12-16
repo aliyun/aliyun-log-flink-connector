@@ -4,17 +4,24 @@ import com.aliyun.openservices.log.common.Shard;
 import com.aliyun.openservices.log.flink.ConfigConstants;
 import com.aliyun.openservices.log.flink.model.LogstoreShardMeta;
 import com.aliyun.openservices.log.flink.model.MemoryLimiter;
+import com.aliyun.openservices.log.flink.source.AliyunLogSource;
+import com.aliyun.openservices.log.flink.source.deserialization.AliyunLogDeserializationSchema;
 import com.aliyun.openservices.log.flink.source.enumerator.assigner.ModuloSplitAssigner;
 import com.aliyun.openservices.log.flink.source.event.ShardReadOnlyEvent;
 import com.aliyun.openservices.log.flink.source.split.AliyunLogSourceSplit;
 import com.aliyun.openservices.log.flink.util.LogClientProxy;
+import com.aliyun.openservices.log.flink.util.LogUtil;
 import com.aliyun.openservices.log.flink.util.RetryPolicy;
 import com.aliyun.openservices.log.http.client.ClientConfiguration;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.api.connector.source.SplitsAssignment;
 import org.apache.flink.metrics.groups.SplitEnumeratorMetricGroup;
+import org.apache.flink.util.Collector;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -235,6 +242,144 @@ public class AliyunLogSourceEnumeratorTest {
         assertTrue(restoredContext.sentEvents.isEmpty());
     }
 
+    @Test
+    public void testStopTimeValidationAndSourceBoundedness() {
+        long nowSec = System.currentTimeMillis() / 1000L;
+        int historicalStopTime = (int) (nowSec - 3600);
+        int futureStopTime = (int) (nowSec + 3600);
+
+        assertEquals(Integer.valueOf(historicalStopTime),
+                LogUtil.parseAndValidateStopTime(String.valueOf(historicalStopTime), nowSec));
+        assertEquals(null, LogUtil.parseAndValidateStopTime("", nowSec));
+
+        // Unbounded source when stop.time is not set
+        AliyunLogSource<String> unbounded = AliyunLogSource.<String>builder()
+                .setProject("test-project")
+                .setLogStore("test-store")
+                .setEndpoint("cn-hangzhou.log.aliyuncs.com")
+                .setCredentials("ak", "sk")
+                .setDeserializer(new NoOpDeserializer())
+                .build();
+        assertEquals(Boundedness.CONTINUOUS_UNBOUNDED, unbounded.getBoundedness());
+
+        // Bounded source when historical stop.time is set
+        AliyunLogSource<String> bounded = AliyunLogSource.<String>builder()
+                .setProject("test-project")
+                .setLogStore("test-store")
+                .setEndpoint("cn-hangzhou.log.aliyuncs.com")
+                .setCredentials("ak", "sk")
+                .setDeserializer(new NoOpDeserializer())
+                .setStopTime(historicalStopTime)
+                .build();
+        assertEquals(Boundedness.BOUNDED, bounded.getBoundedness());
+
+        // Future stop.time must be rejected
+        try {
+            AliyunLogSource.<String>builder()
+                    .setProject("test-project")
+                    .setLogStore("test-store")
+                    .setEndpoint("cn-hangzhou.log.aliyuncs.com")
+                    .setCredentials("ak", "sk")
+                    .setDeserializer(new NoOpDeserializer())
+                    .setStopTime(futureStopTime)
+                    .build();
+            org.junit.Assert.fail("Expected IllegalArgumentException for future stop.time");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("historical"));
+        }
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testEnumeratorRejectsStartTimestampAfterStopTime() {
+        long nowSec = System.currentTimeMillis() / 1000L;
+        Properties props = baseProps();
+        props.setProperty(ConfigConstants.LOG_CONSUMER_BEGIN_POSITION, String.valueOf(nowSec - 100));
+        props.setProperty(ConfigConstants.STOP_TIME, String.valueOf(nowSec - 200));
+
+        new AliyunLogSourceEnumerator(
+                new RecordingEnumeratorContext(1), "test-project", "test-store", "ak", "sk",
+                props, new ModuloSplitAssigner(), null);
+    }
+
+    @Test
+    public void testBoundedModeSignalsNoMoreSplitsAndHandlesFailover() {
+        long nowSec = System.currentTimeMillis() / 1000L;
+        int stopTimeSec = (int) (nowSec - 600);
+        Properties props = baseProps();
+        props.setProperty(ConfigConstants.STOP_TIME, String.valueOf(stopTimeSec));
+
+        // Parallelism 3 with only 2 shards -> reader 2 gets 0 splits and still receives NoMoreSplits
+        RecordingEnumeratorContext context = new RecordingEnumeratorContext(3);
+        AliyunLogSourceEnumerator enumerator = new AliyunLogSourceEnumerator(
+                context, "test-project", "test-store", "ak", "sk",
+                props, new ModuloSplitAssigner(), null);
+
+        LogClientProxy fakeClient = new LogClientProxy(
+                "cn-hangzhou.log.aliyuncs.com", "ak", "sk", "test",
+                RetryPolicy.builder().build(), new MemoryLimiter(new Properties()), new ClientConfiguration()) {
+            @Override
+            public List<Shard> listShards(String project, String logstore) {
+                return Arrays.asList(
+                        new Shard(0, "readwrite", "00", "7f", 0),
+                        new Shard(1, "readwrite", "80", "ff", 0));
+            }
+
+            @Override
+            public String getBeginCursor(String project, String logstore, int shard) {
+                return "begin-" + shard;
+            }
+
+            @Override
+            public String getCursorAtTimestamp(String project, String logstore, int shard, int timestamp) {
+                assertEquals(stopTimeSec, timestamp);
+                return "stop-" + shard;
+            }
+        };
+        enumerator.setLogClientForTesting(fakeClient);
+
+        // Initial discovery runs before readers register
+        enumerator.discoverAndAssignSplits();
+        assertTrue(context.assignedSplits.isEmpty());
+        assertTrue(context.noMoreSplitsSubtasks.isEmpty());
+        assertEquals(0, context.periodicDiscoveryCount);
+
+        // Register all 3 readers -> each receives its splits + exactly one NoMoreSplits signal
+        context.registerReader(0);
+        enumerator.addReader(0);
+        context.registerReader(1);
+        enumerator.addReader(1);
+        context.registerReader(2);
+        enumerator.addReader(2);
+
+        assertEquals(2, context.assignedSplits.size());
+        for (AliyunLogSourceSplit split : context.assignedSplits) {
+            assertEquals("stop-" + split.getShardId(), split.getStopCursor());
+        }
+        assertEquals(Arrays.asList(0, 1, 2), context.noMoreSplitsSubtasks);
+
+        // Extra handleSplitRequest must not duplicate NoMoreSplits
+        enumerator.handleSplitRequest(0, "localhost");
+        assertEquals(3, context.noMoreSplitsSubtasks.size());
+
+        // Simulate reader 0 failover: Flink unregisters failed reader 0, returns split 0, then reader 0 restarts
+        context.unregisterReader(0);
+        AliyunLogSourceSplit returned0 = new AliyunLogSourceSplit(
+                new LogstoreShardMeta("test-store", 0, "readwrite"), "mid-0", "stop-0");
+        context.assignedSplits.clear();
+        context.assignedSplitIds.clear();
+        enumerator.addSplitsBack(Collections.singletonList(returned0), 0);
+        // Reader 1 and 2 were already signaled NoMoreSplits, so split 0 waits for reader 0 to restart
+        assertTrue(context.assignedSplits.isEmpty());
+
+        context.registerReader(0);
+        enumerator.addReader(0);
+        assertEquals(1, context.assignedSplits.size());
+        assertEquals("test-store$0", context.assignedSplits.get(0).splitId());
+        assertEquals("mid-0", context.assignedSplits.get(0).getNextCursor());
+        // Reader 0 receives a fresh NoMoreSplits signal after restart
+        assertEquals(Arrays.asList(0, 1, 2, 0), context.noMoreSplitsSubtasks);
+    }
+
     private static Properties baseProps() {
         Properties props = new Properties();
         props.setProperty(ConfigConstants.LOG_ENDPOINT, "cn-hangzhou.log.aliyuncs.com");
@@ -247,6 +392,8 @@ public class AliyunLogSourceEnumeratorTest {
         final List<AliyunLogSourceSplit> assignedSplits = new ArrayList<>();
         final List<String> assignedSplitIds = new ArrayList<>();
         final List<SourceEvent> sentEvents = new ArrayList<>();
+        final List<Integer> noMoreSplitsSubtasks = new ArrayList<>();
+        int periodicDiscoveryCount = 0;
 
         RecordingEnumeratorContext(int parallelism) {
             this.parallelism = parallelism;
@@ -254,6 +401,10 @@ public class AliyunLogSourceEnumeratorTest {
 
         void registerReader(int subtaskId) {
             readers.put(subtaskId, new ReaderInfo(subtaskId, "localhost"));
+        }
+
+        void unregisterReader(int subtaskId) {
+            readers.remove(subtaskId);
         }
 
         @Override
@@ -288,6 +439,7 @@ public class AliyunLogSourceEnumeratorTest {
 
         @Override
         public void signalNoMoreSplits(int subtask) {
+            noMoreSplitsSubtasks.add(subtask);
         }
 
         @Override
@@ -296,11 +448,23 @@ public class AliyunLogSourceEnumeratorTest {
 
         @Override
         public <T> void callAsync(Callable<T> callable, BiConsumer<T, Throwable> handler, long initialDelay, long period) {
+            periodicDiscoveryCount++;
         }
 
         @Override
         public void runInCoordinatorThread(Runnable runnable) {
             runnable.run();
+        }
+    }
+
+    private static final class NoOpDeserializer implements AliyunLogDeserializationSchema<String> {
+        @Override
+        public void deserialize(com.aliyun.openservices.log.flink.model.PullLogsResult record, Collector<String> out) {
+        }
+
+        @Override
+        public TypeInformation<String> getProducedType() {
+            return Types.STRING;
         }
     }
 }

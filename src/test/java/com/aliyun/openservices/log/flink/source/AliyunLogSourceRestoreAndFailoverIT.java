@@ -627,4 +627,72 @@ public class AliyunLogSourceRestoreAndFailoverIT {
             deleteQuietly(client, project, logstore, cg);
         }
     }
+
+    @Test
+    public void test7_BoundedStopTimeAutoFinishesJob() throws Exception {
+        Client client = createClient();
+        String endpoint = System.getenv("SLS_ENDPOINT");
+        String project = System.getenv("SLS_PROJECT");
+        String logstore = null;
+
+        try {
+            logstore = createTempLogstore(client, project, "bounded");
+            int startTs = (int) (System.currentTimeMillis() / 1000L) - 5;
+
+            putBatch(client, project, logstore, SHARD0_KEY, "B1-S0", 1, 5);
+            putBatch(client, project, logstore, SHARD1_KEY, "B1-S1", 1, 5);
+            // Wait so SLS server receive time advances past B1 before recording stopTs
+            Thread.sleep(3000);
+            int stopTs = (int) (System.currentTimeMillis() / 1000L) - 1;
+            Thread.sleep(2000);
+
+            // Write B2 strictly after stopTs -> must NOT be consumed by bounded source
+            putBatch(client, project, logstore, SHARD0_KEY, "B2-S0", 6, 10);
+            putBatch(client, project, logstore, SHARD1_KEY, "B2-S1", 6, 10);
+            Thread.sleep(1000);
+
+            RUN1_RECORDS.clear();
+
+            Properties props = new Properties();
+            props.setProperty(ConfigConstants.LOG_CHECKPOINT_MODE, CheckpointMode.DISABLED.name());
+            props.setProperty(ConfigConstants.LOG_MAX_NUMBER_PER_FETCH, "10");
+            props.setProperty(ConfigConstants.LOG_FETCH_DATA_INTERVAL_MILLIS, "200");
+
+            AliyunLogSource<String> boundedSource = AliyunLogSource.<String>builder()
+                    .setProject(project)
+                    .setLogStore(logstore)
+                    .setEndpoint(endpoint)
+                    .setCredentialsProviderFactory(new EnvStsCredentialsProviderFactory())
+                    .setStartingPosition(String.valueOf(startTs))
+                    .setStopTime(stopTs)
+                    .setProperties(props)
+                    .setDeserializer(new SeqDeserializer())
+                    .build();
+
+            StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+            // Parallelism 3 > 2 shards so one reader has 0 splits and must still finish via NoMoreSplits
+            env.setParallelism(3);
+            env.fromSource(boundedSource, WatermarkStrategy.noWatermarks(), "sls-bounded-source")
+                    .addSink(new CollectingSink(1));
+
+            try (MiniCluster mc = newMiniCluster(4)) {
+                JobGraph jg = env.getStreamGraph().getJobGraph();
+                JobID jid = mc.submitJob(jg).get(30, TimeUnit.SECONDS).getJobID();
+                // Bounded job must finish automatically without manual cancel
+                org.apache.flink.runtime.jobmaster.JobResult result =
+                        mc.requestJobResult(jid).get(60, TimeUnit.SECONDS);
+                assertTrue("Bounded job must finish cleanly without failure", result.isSuccess());
+            }
+
+            long b1Count = RUN1_RECORDS.stream().filter(s -> s.contains("|B1-")).count();
+            long b2Count = RUN1_RECORDS.stream().filter(s -> s.contains("|B2-")).count();
+            System.out.printf("[bounded-stop-time] total=%d (B1=%d, B2=%d)%n",
+                    RUN1_RECORDS.size(), b1Count, b2Count);
+
+            assertEquals("Bounded job must consume all 10 B1 records", 10, b1Count);
+            assertEquals("Bounded job must NOT consume B2 records after stop.time", 0, b2Count);
+        } finally {
+            deleteQuietly(client, project, logstore, null);
+        }
+    }
 }

@@ -392,4 +392,28 @@ public class AliyunLogSplitReaderTest {
         runningField.setAccessible(true);
         assertFalse((Boolean) runningField.get(reader));
     }
+
+    @Test
+    public void testSplitAlreadyAtStopCursorFinishesImmediatelyWithoutPullLogs() throws Exception {
+        AtomicInteger pullCount = new AtomicInteger(0);
+        LogClientProxy fakeClient = new LogClientProxy(
+                "cn-hangzhou.log.aliyuncs.com", "ak", "sk", "test",
+                RetryPolicy.builder().build(), new MemoryLimiter(new Properties()), new ClientConfiguration()) {
+            @Override
+            public PullLogsResult pullLogs(String project, String logstore, int shard, String cursor, String stopCursor, int count) {
+                pullCount.incrementAndGet();
+                return new PullLogsResult(Collections.emptyList(), shard, cursor, cursor, cursor, 0, 0, 0L);
+            }
+        };
+
+        AliyunLogSplitReader reader = new AliyunLogSplitReader(fakeClient, "test-project", null, new Properties(), null);
+        AliyunLogSourceSplit emptyRangeSplit = new AliyunLogSourceSplit(
+                new LogstoreShardMeta("test-store", 0, "readwrite"), "same-cursor", "same-cursor");
+        reader.handleSplitsChanges(new SplitsAddition<>(Collections.singletonList(emptyRangeSplit)));
+
+        RecordsWithSplitIds<PullLogsResult> batch = reader.fetch();
+        assertTrue(batch.finishedSplits().contains("test-store$0"));
+        assertNull(batch.nextSplit());
+        assertEquals(0, pullCount.get());
+    }
 }
