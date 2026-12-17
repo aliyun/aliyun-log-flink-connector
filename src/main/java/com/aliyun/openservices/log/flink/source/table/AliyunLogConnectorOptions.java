@@ -101,7 +101,9 @@ public final class AliyunLogConnectorOptions {
             ConfigOptions.key("stop.time")
                     .stringType()
                     .noDefaultValue()
-                    .withDescription("Optional stop time as unix timestamp.");
+                    .withDescription(
+                            "Optional stop time as a historical Unix timestamp in seconds (<= current time). "
+                                    + "When set, the source runs in bounded mode and finishes automatically once all shards reach this timestamp.");
 
     public static final ConfigOption<Boolean> IGNORE_PARSE_ERRORS =
             ConfigOptions.key("ignore-parse-errors")

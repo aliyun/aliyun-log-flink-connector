@@ -18,6 +18,7 @@ import com.aliyun.openservices.log.flink.source.split.AliyunLogSourceSplit;
 import com.aliyun.openservices.log.flink.source.split.AliyunLogSourceSplitSerializer;
 import com.aliyun.openservices.log.flink.util.ConfigProperties;
 import com.aliyun.openservices.log.flink.util.LogClientProxy;
+import com.aliyun.openservices.log.flink.util.LogUtil;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.connector.source.*;
 import org.apache.flink.api.java.typeutils.ResultTypeQueryable;
@@ -40,6 +41,7 @@ public class AliyunLogSource<T> implements Source<T, AliyunLogSourceSplit, Aliyu
     private final AliyunLogDeserializationSchema<T> deserializer;
     private final AliyunLogSplitAssigner splitAssigner;
     private final LogCredentialsProviderFactory credentialsProviderFactory;
+    private final boolean bounded;
 
     public AliyunLogSource(
             String project,
@@ -56,6 +58,7 @@ public class AliyunLogSource<T> implements Source<T, AliyunLogSourceSplit, Aliyu
         this.splitAssigner = splitAssigner != null ? splitAssigner : new ModuloSplitAssigner();
         this.credentialsProviderFactory =
                 new StaticCredentialsProviderFactory(accessKeyId, accessKey);
+        this.bounded = LogUtil.parseAndValidateStopTime(this.configProps) != null;
     }
 
     public AliyunLogSource(
@@ -74,6 +77,7 @@ public class AliyunLogSource<T> implements Source<T, AliyunLogSourceSplit, Aliyu
             throw new IllegalArgumentException("CredentialsProviderFactory must not be null");
         }
         this.credentialsProviderFactory = credentialsProviderFactory;
+        this.bounded = LogUtil.parseAndValidateStopTime(this.configProps) != null;
     }
 
     /**
@@ -89,8 +93,7 @@ public class AliyunLogSource<T> implements Source<T, AliyunLogSourceSplit, Aliyu
 
     @Override
     public Boundedness getBoundedness() {
-        // Unbounded source - continuously reads from log service
-        return Boundedness.CONTINUOUS_UNBOUNDED;
+        return bounded ? Boundedness.BOUNDED : Boundedness.CONTINUOUS_UNBOUNDED;
     }
 
     @Override

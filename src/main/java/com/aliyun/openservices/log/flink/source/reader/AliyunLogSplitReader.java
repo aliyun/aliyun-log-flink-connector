@@ -17,6 +17,9 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.*;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -35,7 +38,10 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
 
     // Single split being read by this reader
     private AliyunLogSourceSplit activeSplit;
+    private String currentCursor;
+    private volatile String readOnlySplitId;
     private volatile boolean running = true;
+    private final BlockingQueue<Boolean> wakeupSignal = new ArrayBlockingQueue<>(1);
     private final AliyunLogSourceReaderMetrics sourceReaderMetrics;
 
     public AliyunLogSplitReader(
@@ -61,34 +67,49 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
         try {
             String logstore = activeSplit.getLogstore();
             int shardId = activeSplit.getShardId();
-            String cursor = activeSplit.getNextCursor();
+            String cursor = currentCursor;
             String stopCursor = activeSplit.getStopCursor();
+
+            if (stopCursor != null && stopCursor.equals(cursor)) {
+                String finishedSplitId = activeSplit.splitId();
+                LOG.info("Split {} already at stopCursor {}, marking as finished", finishedSplitId, stopCursor);
+                activeSplit = null;
+                currentCursor = null;
+                if (sourceReaderMetrics != null) {
+                    sourceReaderMetrics.recordFetchEventTimeLag(TimestampAssigner.NO_TIMESTAMP);
+                }
+                return new AliyunLogRecordsWithSplitIds(Collections.emptyList(),
+                        Collections.singleton(finishedSplitId));
+            }
 
             PullLogsResult result = logClient.pullLogs(
                     project, logstore, shardId, cursor, stopCursor, fetchSize);
 
             String nextCursor = result.getNextCursor();
-            // Update cursor
-            activeSplit.setNextCursor(nextCursor);
+            // Advance reader-local cursor without mutating the shared AliyunLogSourceSplit instance
+            currentCursor = nextCursor;
+
+            boolean isReadOnly = activeSplit.isReadOnly() || activeSplit.splitId().equals(this.readOnlySplitId);
+            String endCursor = activeSplit.getShardMeta().getEndCursor();
 
             boolean reachedStopCursor = stopCursor != null && stopCursor.equals(nextCursor);
-            boolean reachedReadOnlyEnd = activeSplit.isReadOnly()
+            boolean reachedReadOnlyEnd = isReadOnly
                     && nextCursor != null
-                    && nextCursor.equals(activeSplit.getShardMeta().getEndCursor());
+                    && nextCursor.equals(endCursor);
             boolean readOnlyNoProgress = result.getCount() == 0
-                    && cursor.equals(nextCursor)
-                    && activeSplit.isReadOnly();
+                    && Objects.equals(cursor, nextCursor)
+                    && isReadOnly;
             boolean isFinished = reachedStopCursor || reachedReadOnlyEnd || readOnlyNoProgress;
             if (isFinished) {
-                LOG.debug("Split {} finished: reachedStopCursor={}, reachedReadOnlyEnd={}, readOnlyNoProgress={}",
+                LOG.info("Split {} finished: reachedStopCursor={}, reachedReadOnlyEnd={}, readOnlyNoProgress={}",
                         activeSplit.splitId(), reachedStopCursor, reachedReadOnlyEnd, readOnlyNoProgress);
             }
 
-            // Adjust fetch frequency
+            // Adjust fetch frequency (interruptible by wakeUp())
             long sleepTime = calculateSleepTime(result.getRawSize());
-            if (sleepTime > 0 && result.getCount() == 0) {
+            if (!isFinished && sleepTime > 0 && result.getCount() == 0) {
                 try {
-                    Thread.sleep(sleepTime);
+                    wakeupSignal.poll(sleepTime, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     running = false;
@@ -98,7 +119,10 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
             if (isFinished) {
                 String finishedSplitId = activeSplit.splitId();
                 activeSplit = null;
-                sourceReaderMetrics.recordFetchEventTimeLag(TimestampAssigner.NO_TIMESTAMP);
+                currentCursor = null;
+                if (sourceReaderMetrics != null) {
+                    sourceReaderMetrics.recordFetchEventTimeLag(TimestampAssigner.NO_TIMESTAMP);
+                }
                 if (result.getCount() > 0) {
                     return new AliyunLogRecordsWithSplitIds(
                             Collections.singletonList(new RecordWithSplitId<>(result, finishedSplitId)),
@@ -108,10 +132,12 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
                 return new AliyunLogRecordsWithSplitIds(Collections.emptyList(),
                         Collections.singleton(finishedSplitId));
             }
-            if (result.getCursorTime() > 0) {
+            if (sourceReaderMetrics != null && result.getCursorTime() > 0) {
                 sourceReaderMetrics.recordFetchEventTimeLag(System.currentTimeMillis() - result.getCursorTime());
             }
             if (result.getCount() > 0) {
+                // Returning control to SplitFetcher now; clear any stale wakeup token from before/during pullLogs
+                wakeupSignal.poll();
                 return new AliyunLogRecordsWithSplitIds(
                         Collections.singletonList(new RecordWithSplitId<>(result, activeSplit.splitId())),
                         Collections.emptySet());
@@ -124,6 +150,7 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
                 LOG.warn("Shard {} no longer exists, marking split as finished", activeSplit.getShardId());
                 String splitId = activeSplit.splitId();
                 activeSplit = null;
+                currentCursor = null;
                 return new AliyunLogRecordsWithSplitIds(Collections.emptyList(),
                         Collections.singleton(splitId));
             } else {
@@ -143,8 +170,15 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
             SplitsAddition<AliyunLogSourceSplit> addition = (SplitsAddition<AliyunLogSourceSplit>) splitsChange;
             List<AliyunLogSourceSplit> splits = addition.splits();
             if (!splits.isEmpty()) {
+                AliyunLogSourceSplit incoming = splits.get(0);
+                if (activeSplit != null && activeSplit.splitId().equals(incoming.splitId())) {
+                    LOG.warn("Ignoring duplicate split assignment for already active split {}, keeping cursor {} instead of {}",
+                            activeSplit.splitId(), currentCursor, incoming.getNextCursor());
+                    return;
+                }
                 // This reader handles only one split - take the first one
-                activeSplit = splits.get(0);
+                activeSplit = incoming;
+                currentCursor = incoming.getNextCursor();
                 LOG.debug("Assigned split {} to reader", activeSplit.splitId());
                 if (splits.size() > 1) {
                     LOG.warn("Multiple splits provided to single-split reader, only using first: {}",
@@ -154,15 +188,22 @@ public class AliyunLogSplitReader implements SplitReader<PullLogsResult, AliyunL
         }
     }
 
+    public void markAsReadOnly(String splitId) {
+        this.readOnlySplitId = splitId;
+        wakeUp();
+    }
+
     @Override
     public void wakeUp() {
-        // No-op, fetch() will be called again
+        wakeupSignal.offer(Boolean.TRUE);
     }
 
     @Override
     public void close() throws IOException {
         running = false;
+        wakeUp();
         activeSplit = null;
+        currentCursor = null;
     }
 
     /**

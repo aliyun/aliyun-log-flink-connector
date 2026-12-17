@@ -10,7 +10,7 @@
 <dependency>
     <groupId>com.aliyun.openservices</groupId>
     <artifactId>flink-log-connector</artifactId>
-    <version>0.1.47</version>
+    <version>0.1.48</version>
 </dependency>
 <dependency>
     <groupId>com.google.protobuf</groupId>
@@ -60,7 +60,7 @@ DataStream<MyRecord> stream = env.fromSource(
 | `setFallbackPosition(StartingPosition)` | 否 | `earliest` | 起始位置为 checkpoint 且服务端没有 checkpoint 时使用的兜底位置，不能设置为 checkpoint。 |
 | `setSplitAssigner(AliyunLogSplitAssigner)` | 否 | `ModuloSplitAssigner` | shard 到 source reader 的分配策略。默认按 shard id 和并行度取模，也可以使用 `RoundRobinSplitAssigner` 或自定义实现。 |
 | `setProperty(String key, String value)` / `setProperties(Properties properties)` | 否 | 无 | 设置高级参数。 |
-| `ConfigConstants.STOP_TIME` (`stop.time`) | 否 | 无 | 停止消费的 Unix 秒级时间戳。读取到该时间点后停止对应 shard 的消费，适合离线补数据。 |
+| `setStopTime(int stopTimeSec)` / `ConfigConstants.STOP_TIME` (`stop.time`) | 否 | 无 | 停止消费的**历史** Unix 秒级时间戳（必须 `<= 当前时间`）。配置后 Source 切换为有界模式（`Boundedness.BOUNDED`），仅启动时发现一次分片，所有 shard 读取到截止时间后自动结束作业，适合历史数据回溯与批处理。不支持未来时间。 |
 | `ConfigConstants.LOG_CHECKPOINT_MODE` (`LOG_CHECKPOINT_MODE`) | 否 | `ON_CHECKPOINTS` | 服务端 checkpoint 提交模式。`ON_CHECKPOINTS` 在 Flink checkpoint 完成时提交；`PERIODIC` 独立定时提交；`DISABLED` 不提交到服务端。 |
 | `ConfigConstants.LOG_COMMIT_INTERVAL_MILLIS` (`LOG_COMMIT_INTERVAL`) | 否 | `10000` | `PERIODIC` 模式下提交服务端 checkpoint 的间隔。 |
 | `ConfigConstants.LOG_MAX_NUMBER_PER_FETCH` (`MAX_NUMBER_PER_FETCH`) | 否 | `100` | 单次从单个 shard 拉取的最大 LogGroup 数量。调大可提升吞吐，但会增加单次处理和内存压力。 |
@@ -80,6 +80,14 @@ DataStream<MyRecord> stream = env.fromSource(
 | `ConfigConstants.PROXY_PASSWORD` (`proxy.password`) | 否 | 无 | HTTP 代理密码。 |
 | `ConfigConstants.PROXY_DOMAIN` (`proxy.domain`) | 否 | 无 | NTLM 代理域。 |
 | `ConfigConstants.PROXY_WORKSTATION` (`proxy.workstation`) | 否 | 无 | NTLM 代理工作站。 |
+
+### 有界消费（`stop.time`）
+
+当配置了 `stop.time`（DataStream 可通过 `setStopTime(int)` 或 `setProperty(ConfigConstants.STOP_TIME, ...)`，SQL 可通过 DDL 的 `'stop.time' = '...'`）时，`AliyunLogSource` 会自动切换为有界模式（`Boundedness.BOUNDED`）：
+
+- **仅支持历史时间**：`stop.time` 必须是正的 Unix 秒级时间戳且不能大于当前时间（`<= now`）；若配置了未来时间，作业构建/启动阶段会直接抛出 `IllegalArgumentException`（因为 SLS `GetCursor(shard, timestamp)` 对未来时间只返回当前末尾游标，且无法预知未来可能分裂出的新 shard）。
+- **分片发现与自动结束**：有界模式下只在启动时执行一次分片发现（不再周期性轮询新分片），为所有已注册的 Reader 下发分片并发送 `NoMoreSplits` 信号；当每个 shard 都消费到对应 `stopCursor` 后，Source 算子与 Flink 作业会自动正常进入 `FINISHED` 状态，也可直接用于 Flink Batch / SQL 批处理模式。
+- **起始位置限制**：有界模式仅支持搭配 `earliest` 或小于等于 `stop.time` 的历史秒级时间戳；若配置为 `latest`、`checkpoint` 或起始时间戳大于 `stop.time`，构建/启动校验会直接报错。
 
 ### 动态凭证
 
@@ -574,7 +582,7 @@ CREATE TABLE sls_logs_with_dynamic_credentials (
 | `fetch.interval.ms` | Source | 否 | `100` | 一次拉取没有返回数据时，下次拉取前的等待间隔。 |
 | `max.number.per.fetch` | Source | 否 | `100` | 单次从单个 shard 拉取的最大 LogGroup 数量。 |
 | `shards.discovery.interval.ms` | Source | 否 | `60000` | 发现 shard split/merge 的周期。 |
-| `stop.time` | Source | 否 | 无 | 停止消费的 Unix 秒级时间戳。 |
+| `stop.time` | Source | 否 | 无 | 停止消费的**历史** Unix 秒级时间戳（必须 `<= 当前时间`）。配置后 Source 切换为有界模式，消费到截止时间后自动结束作业；不支持未来时间。 |
 | `ignore-parse-errors` | Source | 否 | `false` | 字段类型转换失败时是否输出 `NULL`。`false` 表示抛出异常。 |
 | `scan.parallelism` | Source | 否 | Flink 规划决定 | Source 并行度。 |
 | `sink.topic` | Sink | 否 | `""` | SQL Sink 写入时默认使用的 LogGroup topic，可被 `__topic__` 列覆盖。 |

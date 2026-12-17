@@ -7,6 +7,7 @@ import com.aliyun.openservices.log.flink.auth.StaticCredentialsProviderFactory;
 import com.aliyun.openservices.log.flink.model.LogstoreShardMeta;
 import com.aliyun.openservices.log.flink.source.StartingPosition;
 import com.aliyun.openservices.log.flink.source.enumerator.assigner.ModuloSplitAssigner;
+import com.aliyun.openservices.log.flink.source.event.ShardReadOnlyEvent;
 import com.aliyun.openservices.log.flink.source.split.AliyunLogSourceSplit;
 import com.aliyun.openservices.log.flink.util.Consts;
 import com.aliyun.openservices.log.flink.util.LogClientProxy;
@@ -20,6 +21,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Enumerator for Aliyun Log Source that discovers shards and assigns them to readers.
@@ -39,15 +41,22 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
     private final StartingPosition defaultPosition;
     private final String timestampPosition;
     private final long discoveryIntervalMs;
-    private final String stopTime;
+    private final Integer stopTimeSec;
+    private final boolean bounded;
 
     // Track assigned splits per reader
     private final Map<Integer, Set<AliyunLogSourceSplit>> assignedSplits = new HashMap<>();
-    // Track all discovered splits
-    private final Map<String, AliyunLogSourceSplit> discoveredSplits = new HashMap<>();
+    // Track all discovered splits (read by async discovery thread to skip already-discovered shards)
+    private final Map<String, AliyunLogSourceSplit> discoveredSplits = new ConcurrentHashMap<>();
+    // Track splits already known to be read-only (read by async discovery thread to detect RW -> RO transitions)
+    private final Set<String> readOnlySplitIds = ConcurrentHashMap.newKeySet();
+    // Track readers that have already received NoMoreSplitsEvent in bounded mode
+    private final Set<Integer> noMoreSplitsSignaledReaders = new HashSet<>();
+    // Splits returned by a failed subtask in bounded mode, handed back directly when that subtask restarts
+    private final Map<Integer, List<AliyunLogSourceSplit>> returnedSplitsBySubtask = new HashMap<>();
+    private boolean initialDiscoveryCompleted = false;
     private boolean consumerGroupCreated = false;
     private final SplitAssignerContext splitAssignerContext;
-    private final Set<Integer> readersWithRestoredAssignments = new HashSet<>();
 
     public AliyunLogSourceEnumerator(
             SplitEnumeratorContext<AliyunLogSourceSplit> context,
@@ -100,7 +109,10 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
             this.timestampPosition = null;
         }
         this.discoveryIntervalMs = LogUtil.getDiscoveryIntervalMs(configProps);
-        this.stopTime = configProps.getProperty(ConfigConstants.STOP_TIME);
+        // AliyunLogSource already validates stop.time <= client wall-clock time; skip wall-clock
+        // re-check on JM to avoid spurious failures from small client/JM clock skew.
+        this.stopTimeSec = LogUtil.parseAndValidateStopTime(configProps, false);
+        this.bounded = this.stopTimeSec != null;
 
         // Restore state from checkpoint if available
         if (checkpoint != null) {
@@ -129,7 +141,15 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
                     discoveredSplits.put(split.splitId(), split);
                 }
             }
+            for (AliyunLogSourceSplit split : discoveredSplits.values()) {
+                if (split.isReadOnly()) {
+                    readOnlySplitIds.add(split.splitId());
+                }
+            }
             LOG.info("Total discovered splits after restore: {}", discoveredSplits.size());
+            if (!discoveredSplits.isEmpty()) {
+                this.initialDiscoveryCompleted = true;
+            }
         }
         this.splitAssignerContext = new SplitAssignerContext(context, assignedSplits);
     }
@@ -142,47 +162,62 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
                 credentialsProviderFactory,
                 context.currentParallelism());
         createConsumerGroupIfConfigured();
-        // If we restored from checkpoint, we need to reassign splits to registered readers
-        // Otherwise, discover and assign new splits
-        if (!assignedSplits.isEmpty() || !discoveredSplits.isEmpty()) {
-            LOG.info("Restored state detected: {} assigned split groups, {} discovered splits. Reassigning splits to registered readers.",
+        // If we restored from checkpoint, already-assigned splits are restored directly by
+        // SourceReaders from Flink operator state with their latest cursors; only pending
+        // (unassigned) splits should be assigned by the enumerator.
+        if (!discoveredSplits.isEmpty()) {
+            LOG.info("Restored state detected: {} assigned split groups, {} discovered splits. Assigning pending splits only.",
                     assignedSplits.size(), discoveredSplits.size());
-            moveOutOfRangeAssignmentsToPending();
-            reassignRestoredSplitsToRegisteredReaders();
+            initialDiscoveryCompleted = true;
             assignPendingSplits();
         } else {
             // Fresh start - discover and assign splits
             discoverAndAssignSplits();
         }
 
-        schedulePeriodicDiscovery();
-    }
-
-    /**
-     * Reassigns splits that were previously assigned according to the checkpoint.
-     * This is called when restoring from a checkpoint to ensure splits are properly
-     * assigned to the currently registered readers.
-     */
-    private void reassignRestoredSplitsToRegisteredReaders() {
-        context.registeredReaders().keySet().forEach(this::assignRestoredSplitsToReader);
+        if (bounded) {
+            LOG.info("Bounded mode enabled with stop.time={} (Unix seconds); periodic shard discovery is disabled.",
+                    stopTimeSec);
+            signalNoMoreSplitsToRegisteredReaders();
+        } else {
+            schedulePeriodicDiscovery();
+        }
     }
 
     @Override
     public void handleSplitRequest(int subtaskId, @Nullable String requesterHostname) {
         LOG.info("Received split request from subtask {}", subtaskId);
-        assignRestoredSplitsToReader(subtaskId);
         // Assign any pending splits to this reader
         assignPendingSplitsToReader(subtaskId);
+        if (bounded && initialDiscoveryCompleted) {
+            signalNoMoreSplitsIfNeeded(subtaskId);
+        }
     }
 
     @Override
     public void addSplitsBack(List<AliyunLogSourceSplit> splits, int subtaskId) {
         LOG.info("Adding {} splits back from subtask {}", splits.size(), subtaskId);
-        // Remove from assigned splits
-        splits.forEach(assignedSplits.computeIfAbsent(subtaskId, k -> new HashSet<>())::remove);
-        // Add back to discovered splits for reassignment
+        noMoreSplitsSignaledReaders.remove(subtaskId);
+        // Remove from all assigned split sets so redistributed splits are also cleanly unassigned
         for (AliyunLogSourceSplit split : splits) {
+            for (Set<AliyunLogSourceSplit> assigned : assignedSplits.values()) {
+                assigned.remove(split);
+            }
+            AliyunLogSourceSplit existing = discoveredSplits.get(split.splitId());
+            if (existing != null && existing.isReadOnly() && !split.isReadOnly()) {
+                split.setReadOnly(true);
+                split.getShardMeta().setShardStatus(Consts.READONLY_SHARD_STATUS);
+            }
+            if (split.isReadOnly()) {
+                readOnlySplitIds.add(split.splitId());
+            }
             discoveredSplits.put(split.splitId(), split);
+        }
+        if (bounded && !splits.isEmpty()) {
+            returnedSplitsBySubtask.computeIfAbsent(subtaskId, k -> new ArrayList<>()).addAll(splits);
+            if (context.registeredReaders().containsKey(subtaskId)) {
+                assignReturnedSplitsToReader(subtaskId);
+            }
         }
         // Try to reassign
         assignPendingSplits();
@@ -191,10 +226,18 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
     @Override
     public void addReader(int subtaskId) {
         LOG.info("Adding reader {}", subtaskId);
+        noMoreSplitsSignaledReaders.remove(subtaskId);
         assignedSplits.putIfAbsent(subtaskId, new HashSet<>());
-        assignRestoredSplitsToReader(subtaskId);
+        // In bounded mode, directly hand back splits returned by this subtask on local failover
+        // so rescale + partial failover cannot orphan splits whose assigner mapping differs
+        assignReturnedSplitsToReader(subtaskId);
         // Assign any pending splits to this new reader
         assignPendingSplitsToReader(subtaskId);
+        // Notify reader about any splits already known to be read-only so restored readers can finish draining them
+        notifyReaderOfKnownReadOnlySplits(subtaskId);
+        if (bounded && initialDiscoveryCompleted) {
+            signalNoMoreSplitsIfNeeded(subtaskId);
+        }
     }
 
     @Override
@@ -227,20 +270,24 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
     private void schedulePeriodicDiscovery() {
         context.callAsync(
                 this::discoverSplits,
-                (newSplits, throwable) -> {
+                (discoveryResult, throwable) -> {
                     if (throwable != null) {
                         LOG.error("Error during periodic shard discovery", throwable);
                         return;
                     }
-                    addDiscoveredSplitsAndAssign(newSplits);
+                    handleDiscoveryResult(discoveryResult);
                 },
                 discoveryIntervalMs,
                 discoveryIntervalMs);
     }
 
-    private void discoverAndAssignSplits() {
+    void discoverAndAssignSplits() {
         try {
-            addDiscoveredSplitsAndAssign(discoverSplits());
+            handleDiscoveryResult(discoverSplits());
+            initialDiscoveryCompleted = true;
+            if (bounded) {
+                signalNoMoreSplitsToRegisteredReaders();
+            }
         } catch (Exception e) {
             LOG.error("Failed to discover Aliyun Log shards for project {} and logstore {}.",
                     project, logstore, e);
@@ -249,37 +296,74 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
         }
     }
 
-    private List<AliyunLogSourceSplit> discoverSplits() throws Exception {
-        LOG.info("Starting shard discovery for project={}, logstore={}", project, logstore);
-        List<LogstoreShardMeta> shards = discoverShards();
-        LOG.info("Discovered {} shards", shards.size());
-
-        List<AliyunLogSourceSplit> newSplits = createSplitsForShards(shards);
-        LOG.info("Created {} splits from shards", newSplits.size());
-        return newSplits;
+    void setLogClientForTesting(LogClientProxy logClient) {
+        this.logClient = logClient;
     }
 
-    private void addDiscoveredSplitsAndAssign(List<AliyunLogSourceSplit> newSplits) {
-        if (newSplits == null || newSplits.isEmpty()) {
+    private DiscoveryResult discoverSplits() throws Exception {
+        LOG.info("Starting shard discovery for project={}, logstore={}", project, logstore);
+        ShardDiscoveryResult shardDiscovery = discoverShards();
+        LOG.info("Discovered {} new shards and {} newly read-only shards",
+                shardDiscovery.newShards.size(), shardDiscovery.newlyReadOnlySplitIds.size());
+
+        List<AliyunLogSourceSplit> newSplits = createSplitsForShards(shardDiscovery.newShards);
+        LOG.info("Created {} splits from shards", newSplits.size());
+        return new DiscoveryResult(newSplits, shardDiscovery.newlyReadOnlySplitIds);
+    }
+
+    private void handleDiscoveryResult(DiscoveryResult discoveryResult) {
+        if (discoveryResult == null) {
             return;
         }
         int newSplitCount = 0;
-        for (AliyunLogSourceSplit split : newSplits) {
+        for (AliyunLogSourceSplit split : discoveryResult.newSplits) {
             if (!discoveredSplits.containsKey(split.splitId())) {
                 LOG.info("Discovered new shard: {} (shardId: {}, cursor: {})",
                         split.splitId(), split.getShardId(), split.getNextCursor());
                 discoveredSplits.put(split.splitId(), split);
+                if (split.isReadOnly()) {
+                    readOnlySplitIds.add(split.splitId());
+                }
                 newSplitCount++;
             }
         }
-        LOG.info("Added {} new splits, total discovered splits: {}", newSplitCount, discoveredSplits.size());
-        assignPendingSplits();
+
+        Set<String> transitionedToReadOnly = new HashSet<>();
+        for (String splitId : discoveryResult.newlyReadOnlySplitIds) {
+            AliyunLogSourceSplit existing = discoveredSplits.get(splitId);
+            if (existing != null && readOnlySplitIds.add(splitId)) {
+                existing.setReadOnly(true);
+                existing.getShardMeta().setShardStatus(Consts.READONLY_SHARD_STATUS);
+                transitionedToReadOnly.add(splitId);
+                LOG.info("Shard {} transitioned to read-only", splitId);
+            }
+        }
+
+        if (!transitionedToReadOnly.isEmpty()) {
+            ShardReadOnlyEvent event = new ShardReadOnlyEvent(transitionedToReadOnly);
+            for (Integer readerId : context.registeredReaders().keySet()) {
+                context.sendEventToSourceReader(readerId, event);
+            }
+        }
+
+        if (newSplitCount > 0) {
+            LOG.info("Added {} new splits, total discovered splits: {}", newSplitCount, discoveredSplits.size());
+            assignPendingSplits();
+        }
     }
 
-    private List<LogstoreShardMeta> discoverShards() throws Exception {
+    private void notifyReaderOfKnownReadOnlySplits(int subtaskId) {
+        if (readOnlySplitIds.isEmpty()) {
+            return;
+        }
+        context.sendEventToSourceReader(subtaskId, new ShardReadOnlyEvent(readOnlySplitIds));
+    }
+
+    private ShardDiscoveryResult discoverShards() throws Exception {
         createConsumerGroupIfConfigured();
 
         List<LogstoreShardMeta> shardMetas = new ArrayList<>();
+        Set<String> newlyReadOnlySplitIds = new HashSet<>();
         LOG.debug("Listing shards for project={}, logstore={}", project, logstore);
         List<Shard> shards = logClient.listShards(project, logstore);
         LOG.debug("Found {} shards from API", shards.size());
@@ -288,10 +372,14 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
             LogstoreShardMeta shardMeta = new LogstoreShardMeta(
                     logstore, shard.getShardId(), shard.getStatus());
 
-            if (shardMeta.isReadOnly() && shardMeta.getEndCursor() == null) {
-                String endCursor = logClient.getEndCursor(project, logstore, shard.GetShardId());
-                shardMeta.setEndCursor(endCursor);
-                LOG.debug("Got end cursor for read-only shard {}: {}", shard.GetShardId(), endCursor);
+            if (discoveredSplits.containsKey(shardMeta.getId())) {
+                if (shardMeta.isReadOnly() && !readOnlySplitIds.contains(shardMeta.getId())) {
+                    newlyReadOnlySplitIds.add(shardMeta.getId());
+                    LOG.debug("Detected existing shard {} transitioned to read-only", shardMeta.getId());
+                } else {
+                    LOG.debug("Shard {} already discovered, skipping metadata fetch", shardMeta.getId());
+                }
+                continue;
             }
 
             shardMetas.add(shardMeta);
@@ -299,7 +387,27 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
                     shard.getShardId(), shard.getStatus(), shardMeta.isReadOnly());
         }
 
-        return shardMetas;
+        return new ShardDiscoveryResult(shardMetas, newlyReadOnlySplitIds);
+    }
+
+    private static final class ShardDiscoveryResult {
+        final List<LogstoreShardMeta> newShards;
+        final Set<String> newlyReadOnlySplitIds;
+
+        ShardDiscoveryResult(List<LogstoreShardMeta> newShards, Set<String> newlyReadOnlySplitIds) {
+            this.newShards = newShards;
+            this.newlyReadOnlySplitIds = newlyReadOnlySplitIds;
+        }
+    }
+
+    private static final class DiscoveryResult {
+        final List<AliyunLogSourceSplit> newSplits;
+        final Set<String> newlyReadOnlySplitIds;
+
+        DiscoveryResult(List<AliyunLogSourceSplit> newSplits, Set<String> newlyReadOnlySplitIds) {
+            this.newSplits = newSplits;
+            this.newlyReadOnlySplitIds = newlyReadOnlySplitIds;
+        }
     }
 
     private List<AliyunLogSourceSplit> createSplitsForShards(List<LogstoreShardMeta> shards) throws Exception {
@@ -308,6 +416,10 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
 
         for (LogstoreShardMeta shardMeta : shards) {
             String splitId = shardMeta.getId();
+            if (discoveredSplits.containsKey(splitId)) {
+                LOG.debug("Split {} already discovered, skipping initial cursor fetch", splitId);
+                continue;
+            }
 
             LOG.debug("Creating split candidate: {}, fetching cursors", splitId);
             String initialCursor = getInitialCursor(shardMeta);
@@ -330,34 +442,6 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
 
         LOG.info("Created {} new splits from {} shards", splits.size(), shards.size());
         return splits;
-    }
-
-    private void moveOutOfRangeAssignmentsToPending() {
-        int parallelism = context.currentParallelism();
-        Iterator<Map.Entry<Integer, Set<AliyunLogSourceSplit>>> iterator = assignedSplits.entrySet().iterator();
-        while (iterator.hasNext()) {
-            Map.Entry<Integer, Set<AliyunLogSourceSplit>> entry = iterator.next();
-            int readerId = entry.getKey();
-            if (readerId < 0 || readerId >= parallelism) {
-                LOG.warn("Reader {} from checkpoint is outside current parallelism {}, moving {} splits back to pending",
-                        readerId, parallelism, entry.getValue().size());
-                iterator.remove();
-            }
-        }
-    }
-
-    private void assignRestoredSplitsToReader(int readerId) {
-        if (!readersWithRestoredAssignments.add(readerId)) {
-            return;
-        }
-        Set<AliyunLogSourceSplit> splits = assignedSplits.get(readerId);
-        if (splits == null || splits.isEmpty()) {
-            return;
-        }
-        List<AliyunLogSourceSplit> splitsToAssign = new ArrayList<>(splits);
-        LOG.info("Reassigning {} restored splits to reader {}: {}", splitsToAssign.size(), readerId,
-                splitsToAssign.stream().map(AliyunLogSourceSplit::splitId).collect(java.util.stream.Collectors.toList()));
-        context.assignSplits(new SplitsAssignment<>(Collections.singletonMap(readerId, splitsToAssign)));
     }
 
     private String getInitialCursor(LogstoreShardMeta shardMeta) throws Exception {
@@ -419,25 +503,62 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
         }
     }
 
-    private String getStopCursor(LogstoreShardMeta shardMeta) {
-        if (stopTime != null && !stopTime.isEmpty()) {
-            try {
-                int timestamp = Integer.parseInt(stopTime);
-                try {
-                    return logClient.getCursorAtTimestamp(project, shardMeta.getLogstore(), shardMeta.getShardId(), timestamp);
-                } catch (Exception e) {
-                    LOG.warn("Failed to get stop cursor for shard {}", shardMeta.getId(), e);
-                }
-            } catch (NumberFormatException e) {
-                LOG.warn("Invalid stop time: {}", stopTime);
-            }
+    private String getStopCursor(LogstoreShardMeta shardMeta) throws Exception {
+        if (stopTimeSec != null) {
+            return logClient.getCursorAtTimestamp(
+                    project, shardMeta.getLogstore(), shardMeta.getShardId(), stopTimeSec);
         }
         return null;
     }
 
+    private void signalNoMoreSplitsToRegisteredReaders() {
+        for (Integer readerId : context.registeredReaders().keySet()) {
+            signalNoMoreSplitsIfNeeded(readerId);
+        }
+    }
+
+    private void signalNoMoreSplitsIfNeeded(int subtaskId) {
+        if (noMoreSplitsSignaledReaders.add(subtaskId)) {
+            LOG.info("Signaling no more splits to reader {} in bounded mode (stop.time={})",
+                    subtaskId, stopTimeSec);
+            context.signalNoMoreSplits(subtaskId);
+        }
+    }
+
+    private void assignReturnedSplitsToReader(int readerId) {
+        List<AliyunLogSourceSplit> returned = returnedSplitsBySubtask.remove(readerId);
+        if (returned == null || returned.isEmpty()) {
+            return;
+        }
+        Set<AliyunLogSourceSplit> readerSplits = assignedSplits.computeIfAbsent(readerId, k -> new HashSet<>());
+        List<AliyunLogSourceSplit> toAssign = new ArrayList<>(returned.size());
+        for (AliyunLogSourceSplit split : returned) {
+            boolean alreadyAssigned = false;
+            for (Set<AliyunLogSourceSplit> assigned : assignedSplits.values()) {
+                if (assigned.contains(split)) {
+                    alreadyAssigned = true;
+                    break;
+                }
+            }
+            if (!alreadyAssigned) {
+                toAssign.add(split);
+            }
+        }
+        if (!toAssign.isEmpty()) {
+            LOG.info("Reassigning {} returned splits directly to reader {}: {}", toAssign.size(), readerId,
+                    toAssign.stream().map(AliyunLogSourceSplit::splitId).collect(java.util.stream.Collectors.toList()));
+            readerSplits.addAll(toAssign);
+            context.assignSplits(new SplitsAssignment<>(Collections.singletonMap(readerId, toAssign)));
+        }
+    }
+
     private void assignPendingSplits() {
         LOG.debug("Assigning pending splits to {} registered readers", context.registeredReaders().size());
-        context.registeredReaders().keySet().forEach(this::assignPendingSplitsToReader);
+        for (Integer readerId : context.registeredReaders().keySet()) {
+            if (!noMoreSplitsSignaledReaders.contains(readerId)) {
+                assignPendingSplitsToReader(readerId);
+            }
+        }
     }
 
     private void assignPendingSplitsToReader(int readerId) {

@@ -3,9 +3,11 @@ package com.aliyun.openservices.log.flink.source.reader;
 import com.aliyun.openservices.log.flink.ConfigConstants;
 import com.aliyun.openservices.log.flink.model.CheckpointCommitter;
 import com.aliyun.openservices.log.flink.model.CheckpointMode;
+import com.aliyun.openservices.log.flink.model.LogstoreShardMeta;
 import com.aliyun.openservices.log.flink.model.PullLogsResult;
 import com.aliyun.openservices.log.flink.source.StartingPosition;
 import com.aliyun.openservices.log.flink.source.deserialization.AliyunLogDeserializationSchema;
+import com.aliyun.openservices.log.flink.source.event.ShardReadOnlyEvent;
 import com.aliyun.openservices.log.flink.source.reader.fetcher.AliyunLogSourceFetcherManager;
 import com.aliyun.openservices.log.flink.source.split.AliyunLogSourceSplit;
 import com.aliyun.openservices.log.flink.source.split.AliyunLogSourceSplitState;
@@ -13,6 +15,7 @@ import com.aliyun.openservices.log.flink.util.Consts;
 import com.aliyun.openservices.log.flink.util.LogClientProxy;
 import com.aliyun.openservices.log.flink.util.LogUtil;
 import org.apache.flink.api.common.state.CheckpointListener;
+import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
@@ -40,6 +43,8 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
     // Cache checkpoints by checkpointId for synchronous commit
     // Map: checkpointId -> Map of split to cursor
     private final SortedMap<Long, Map<AliyunLogSourceSplit, String>> pendingCheckpoints;
+    private final Set<String> activeSplitIds = new HashSet<>();
+    private final Set<String> readOnlySplitIds = new HashSet<>();
 
     private final AliyunLogSourceFetcherManager aliyunLogFetcherManager;
 
@@ -77,7 +82,45 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
     }
 
     @Override
+    public void addSplits(List<AliyunLogSourceSplit> splits) {
+        if (splits == null || splits.isEmpty()) {
+            return;
+        }
+        List<AliyunLogSourceSplit> newSplits = new ArrayList<>(splits.size());
+        for (AliyunLogSourceSplit split : splits) {
+            if (activeSplitIds.add(split.splitId())) {
+                newSplits.add(split);
+            } else {
+                LOG.warn("Ignoring duplicate split assignment for already active split {} (incoming cursor={})",
+                        split.splitId(), split.getNextCursor());
+            }
+        }
+        if (!newSplits.isEmpty()) {
+            super.addSplits(newSplits);
+        }
+    }
+
+    @Override
+    public void handleSourceEvents(SourceEvent sourceEvent) {
+        if (sourceEvent instanceof ShardReadOnlyEvent) {
+            ShardReadOnlyEvent event = (ShardReadOnlyEvent) sourceEvent;
+            for (String splitId : event.getReadOnlySplitIds()) {
+                if (activeSplitIds.contains(splitId)) {
+                    LOG.info("Marking active split {} as read-only", splitId);
+                    readOnlySplitIds.add(splitId);
+                    aliyunLogFetcherManager.markSplitAsReadOnly(splitId);
+                }
+            }
+        } else {
+            super.handleSourceEvents(sourceEvent);
+        }
+    }
+
+    @Override
     protected void onSplitFinished(Map<String, AliyunLogSourceSplitState> finishedSplitIds) {
+        activeSplitIds.removeAll(finishedSplitIds.keySet());
+        readOnlySplitIds.removeAll(finishedSplitIds.keySet());
+        aliyunLogFetcherManager.onSplitsFinished(finishedSplitIds.keySet());
         LOG.info("Finished splits: {}", finishedSplitIds.keySet());
     }
 
@@ -88,7 +131,16 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
 
     @Override
     protected AliyunLogSourceSplit toSplitType(String splitId, AliyunLogSourceSplitState splitState) {
-        return splitState.getAliyunLogSourceSplit();
+        AliyunLogSourceSplit split = splitState.getAliyunLogSourceSplit();
+        if (!split.isReadOnly() && readOnlySplitIds.contains(splitId)) {
+            LogstoreShardMeta updatedMeta = new LogstoreShardMeta(
+                    split.getShardMeta().getLogstore(),
+                    split.getShardMeta().getShardId(),
+                    Consts.READONLY_SHARD_STATUS);
+            updatedMeta.setEndCursor(split.getShardMeta().getEndCursor());
+            return new AliyunLogSourceSplit(updatedMeta, split.getNextCursor(), split.getStopCursor());
+        }
+        return split;
     }
 
     @Override
@@ -115,14 +167,14 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
 
         // Cache checkpoints by checkpointId for ON_CHECKPOINTS mode
         if (checkpointMode == CheckpointMode.ON_CHECKPOINTS && !checkpointMap.isEmpty()) {
-            pendingCheckpoints.put(checkpointId, checkpointMap);
-            // Clean up old checkpoints to prevent memory leaks (keep only last 10)
-            if (pendingCheckpoints.size() > 10) {
-                Long oldestCheckpointId = pendingCheckpoints.keySet().stream()
-                        .min(Long::compareTo)
-                        .orElse(null);
-                pendingCheckpoints.remove(oldestCheckpointId);
-                LOG.debug("Removed old checkpoint {} from cache to prevent memory leak", oldestCheckpointId);
+            synchronized (pendingCheckpoints) {
+                pendingCheckpoints.put(checkpointId, checkpointMap);
+                // Clean up old checkpoints to prevent memory leaks (keep only last 10)
+                while (pendingCheckpoints.size() > 10) {
+                    Long oldestCheckpointId = pendingCheckpoints.firstKey();
+                    pendingCheckpoints.remove(oldestCheckpointId);
+                    LOG.debug("Removed old checkpoint {} from cache to prevent memory leak", oldestCheckpointId);
+                }
             }
             LOG.debug("Cached {} checkpoints for checkpoint {}", checkpointMap.size(), checkpointId);
         }
@@ -140,7 +192,10 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
             LOG.debug("No consumer group configured, skipping checkpoint commit for checkpoint {}", checkpointId);
             return;
         }
-        Map<AliyunLogSourceSplit, String> checkpointMap = pendingCheckpoints.remove(checkpointId);
+        Map<AliyunLogSourceSplit, String> checkpointMap;
+        synchronized (pendingCheckpoints) {
+            checkpointMap = pendingCheckpoints.remove(checkpointId);
+        }
         if (checkpointMap == null || checkpointMap.isEmpty()) {
             LOG.debug("No cached checkpoints found for checkpoint {}", checkpointId);
             return;
@@ -160,16 +215,21 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
         });
     }
 
-    private void removeAllOffsetsToCommitUpToCheckpoint(long checkpointId) {
-        while (!pendingCheckpoints.isEmpty() && pendingCheckpoints.firstKey() <= checkpointId) {
-            pendingCheckpoints.remove(pendingCheckpoints.firstKey());
+    void removeAllOffsetsToCommitUpToCheckpoint(long checkpointId) {
+        synchronized (pendingCheckpoints) {
+            while (!pendingCheckpoints.isEmpty() && pendingCheckpoints.firstKey() <= checkpointId) {
+                pendingCheckpoints.remove(pendingCheckpoints.firstKey());
+            }
         }
     }
 
     @Override
     public void notifyCheckpointAborted(long checkpointId) throws Exception {
         // Remove aborted checkpoint from cache
-        Map<AliyunLogSourceSplit, String> removed = pendingCheckpoints.remove(checkpointId);
+        Map<AliyunLogSourceSplit, String> removed;
+        synchronized (pendingCheckpoints) {
+            removed = pendingCheckpoints.remove(checkpointId);
+        }
         if (removed != null) {
             LOG.debug("Removed aborted checkpoint {} from cache ({} checkpoints)", checkpointId, removed.size());
         }
@@ -182,7 +242,9 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
         if (checkpointCommitter != null) {
             checkpointCommitter.cancel();
         }
-        pendingCheckpoints.clear();
+        synchronized (pendingCheckpoints) {
+            pendingCheckpoints.clear();
+        }
         logClient.close();
     }
 }

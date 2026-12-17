@@ -185,6 +185,21 @@ public class AliyunLogSourceBuilder<T> {
     }
 
     /**
+     * Set the stop time for bounded consumption as a historical Unix timestamp in seconds.
+     *
+     * <p>When configured, the source runs in {@link org.apache.flink.api.connector.source.Boundedness#BOUNDED}
+     * mode, performs a single shard discovery, and finishes automatically once all shards reach the
+     * stop cursor. Only historical timestamps ({@code <= current time}) are supported.
+     *
+     * @param stopTimeSec historical Unix timestamp in seconds
+     * @return this builder for method chaining
+     */
+    public AliyunLogSourceBuilder<T> setStopTime(int stopTimeSec) {
+        configProps.setProperty(ConfigConstants.STOP_TIME, String.valueOf(stopTimeSec));
+        return this;
+    }
+
+    /**
      * Set a custom property.
      *
      * @param key   the property key
