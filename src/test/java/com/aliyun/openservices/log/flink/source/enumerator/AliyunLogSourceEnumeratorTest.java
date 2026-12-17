@@ -305,6 +305,23 @@ public class AliyunLogSourceEnumeratorTest {
             assertTrue(expected.getMessage().contains("LATEST"));
         }
 
+        // StartingPosition.CHECKPOINT cannot be combined with bounded stop.time
+        try {
+            AliyunLogSource.<String>builder()
+                    .setProject("test-project")
+                    .setLogStore("test-store")
+                    .setEndpoint("cn-hangzhou.log.aliyuncs.com")
+                    .setCredentials("ak", "sk")
+                    .setConsumerGroup("test-cg")
+                    .setStartingPosition(com.aliyun.openservices.log.flink.source.StartingPosition.CHECKPOINT)
+                    .setStopTime(historicalStopTime)
+                    .setDeserializer(new NoOpDeserializer())
+                    .build();
+            org.junit.Assert.fail("Expected IllegalArgumentException for CHECKPOINT + stop.time");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("CHECKPOINT"));
+        }
+
         // Starting timestamp > stop.time must fail fast at build() time
         try {
             AliyunLogSource.<String>builder()

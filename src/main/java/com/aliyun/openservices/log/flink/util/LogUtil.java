@@ -58,28 +58,47 @@ public final class LogUtil {
      * {@link ConfigConstants#LOG_CONSUMER_BEGIN_POSITION}.
      *
      * <p>Bounded consumption only supports historical Unix timestamps in seconds (<= current time),
-     * and cannot be combined with {@link StartingPosition#LATEST} or a starting timestamp after {@code stop.time}.
+     * and only supports {@link StartingPosition#EARLIEST} or {@link StartingPosition#TIMESTAMP}
+     * ({@code <= stop.time}).
      *
      * @param properties connector configuration properties
      * @return validated stop time in Unix seconds, or {@code null} when unbounded
      */
     public static Integer parseAndValidateStopTime(Properties properties) {
+        return parseAndValidateStopTime(properties, true);
+    }
+
+    /**
+     * Parses and validates {@link ConfigConstants#STOP_TIME} and starting position compatibility.
+     *
+     * @param properties      connector configuration properties
+     * @param checkNotFuture  whether to reject timestamps greater than local wall-clock time
+     *                        (enabled on client/source construction; disabled on JM enumerator
+     *                        construction to avoid client/JM clock-skew failures)
+     * @return validated stop time in Unix seconds, or {@code null} when unbounded
+     */
+    public static Integer parseAndValidateStopTime(Properties properties, boolean checkNotFuture) {
         if (properties == null) {
             return null;
         }
-        Integer stopTimeSec = parseAndValidateStopTime(
-                properties.getProperty(ConfigConstants.STOP_TIME),
-                System.currentTimeMillis() / 1000L);
+        Integer stopTimeSec = checkNotFuture
+                ? parseAndValidateStopTime(
+                        properties.getProperty(ConfigConstants.STOP_TIME),
+                        System.currentTimeMillis() / 1000L)
+                : parseAndValidateStopTime(
+                        properties.getProperty(ConfigConstants.STOP_TIME),
+                        Long.MAX_VALUE);
         if (stopTimeSec == null) {
             return null;
         }
         String beginPosStr = properties.getProperty(
                 ConfigConstants.LOG_CONSUMER_BEGIN_POSITION, Consts.LOG_BEGIN_CURSOR);
         StartingPosition startingPosition = StartingPosition.fromString(beginPosStr);
-        if (startingPosition == StartingPosition.LATEST) {
+        if (startingPosition == StartingPosition.LATEST || startingPosition == StartingPosition.CHECKPOINT) {
             throw new IllegalArgumentException(
-                    "StartingPosition.LATEST cannot be used with bounded " + ConfigConstants.STOP_TIME
-                            + " (" + stopTimeSec + "). Use EARLIEST, CHECKPOINT, or a historical timestamp <= "
+                    "StartingPosition." + startingPosition.name() + " cannot be used with bounded "
+                            + ConfigConstants.STOP_TIME + " (" + stopTimeSec
+                            + "). Bounded mode only supports EARLIEST or a historical timestamp <= "
                             + ConfigConstants.STOP_TIME + ".");
         }
         if (startingPosition == StartingPosition.TIMESTAMP) {

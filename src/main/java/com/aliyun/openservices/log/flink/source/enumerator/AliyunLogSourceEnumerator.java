@@ -109,7 +109,9 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
             this.timestampPosition = null;
         }
         this.discoveryIntervalMs = LogUtil.getDiscoveryIntervalMs(configProps);
-        this.stopTimeSec = LogUtil.parseAndValidateStopTime(configProps);
+        // AliyunLogSource already validates stop.time <= client wall-clock time; skip wall-clock
+        // re-check on JM to avoid spurious failures from small client/JM clock skew.
+        this.stopTimeSec = LogUtil.parseAndValidateStopTime(configProps, false);
         this.bounded = this.stopTimeSec != null;
 
         // Restore state from checkpoint if available
