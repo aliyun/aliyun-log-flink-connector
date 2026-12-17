@@ -57,7 +57,7 @@ public final class LogUtil {
      * Parses and validates {@link ConfigConstants#STOP_TIME} and checks compatibility with
      * {@link ConfigConstants#LOG_CONSUMER_BEGIN_POSITION}.
      *
-     * <p>Bounded consumption only supports historical Unix timestamps in seconds (<= current time),
+     * <p>Bounded consumption only supports historical Unix timestamps in seconds ({@code <= current time}),
      * and only supports {@link StartingPosition#EARLIEST} or {@link StartingPosition#TIMESTAMP}
      * ({@code <= stop.time}).
      *
