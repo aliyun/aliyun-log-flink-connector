@@ -70,6 +70,8 @@ public class AliyunLogSourceFetcherManager extends SplitFetcherManager<PullLogsR
 
     /**
      * Notify the reader handling the given split that its shard has become read-only.
+     *
+     * @param splitId the split identifier whose shard became read-only
      */
     public void markSplitAsReadOnly(String splitId) {
         Integer fetcherId = this.splitsToFetcherMap.get(splitId);
@@ -85,6 +87,8 @@ public class AliyunLogSourceFetcherManager extends SplitFetcherManager<PullLogsR
 
     /**
      * Clean up split-to-fetcher mappings after splits have finished.
+     *
+     * @param finishedSplitIds the split identifiers that have finished
      */
     public void onSplitsFinished(Collection<String> finishedSplitIds) {
         if (finishedSplitIds == null || finishedSplitIds.isEmpty()) {
