@@ -16,7 +16,7 @@
 <dependency>
     <groupId>com.aliyun.openservices</groupId>
     <artifactId>flink-log-connector</artifactId>
-    <version>0.1.47</version>
+    <version>0.1.48</version>
 </dependency>
 ```
 
