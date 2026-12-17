@@ -98,8 +98,9 @@ public class AliyunLogSourceSplitSerializer implements SimpleVersionedSerializer
         if (length == -1) {
             return null;
         }
-        if (length < 0) {
-            throw new IOException("Corrupt serialized string length: " + length);
+        if (length < 0 || length > in.available()) {
+            throw new IOException("Corrupt serialized string length: " + length
+                    + " (available bytes: " + in.available() + ")");
         }
         byte[] bytes = new byte[length];
         in.readFully(bytes);

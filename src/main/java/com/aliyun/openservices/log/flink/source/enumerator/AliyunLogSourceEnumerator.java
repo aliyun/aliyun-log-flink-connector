@@ -52,6 +52,8 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
     private final Set<String> readOnlySplitIds = ConcurrentHashMap.newKeySet();
     // Track readers that have already received NoMoreSplitsEvent in bounded mode
     private final Set<Integer> noMoreSplitsSignaledReaders = new HashSet<>();
+    // Splits returned by a failed subtask in bounded mode, handed back directly when that subtask restarts
+    private final Map<Integer, List<AliyunLogSourceSplit>> returnedSplitsBySubtask = new HashMap<>();
     private boolean initialDiscoveryCompleted = false;
     private boolean consumerGroupCreated = false;
     private final SplitAssignerContext splitAssignerContext;
@@ -143,7 +145,7 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
                 }
             }
             LOG.info("Total discovered splits after restore: {}", discoveredSplits.size());
-            if (!assignedSplits.isEmpty() || !discoveredSplits.isEmpty()) {
+            if (!discoveredSplits.isEmpty()) {
                 this.initialDiscoveryCompleted = true;
             }
         }
@@ -161,7 +163,7 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
         // If we restored from checkpoint, already-assigned splits are restored directly by
         // SourceReaders from Flink operator state with their latest cursors; only pending
         // (unassigned) splits should be assigned by the enumerator.
-        if (!assignedSplits.isEmpty() || !discoveredSplits.isEmpty()) {
+        if (!discoveredSplits.isEmpty()) {
             LOG.info("Restored state detected: {} assigned split groups, {} discovered splits. Assigning pending splits only.",
                     assignedSplits.size(), discoveredSplits.size());
             initialDiscoveryCompleted = true;
@@ -209,6 +211,12 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
             }
             discoveredSplits.put(split.splitId(), split);
         }
+        if (bounded && !splits.isEmpty()) {
+            returnedSplitsBySubtask.computeIfAbsent(subtaskId, k -> new ArrayList<>()).addAll(splits);
+            if (context.registeredReaders().containsKey(subtaskId)) {
+                assignReturnedSplitsToReader(subtaskId);
+            }
+        }
         // Try to reassign
         assignPendingSplits();
     }
@@ -218,6 +226,9 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
         LOG.info("Adding reader {}", subtaskId);
         noMoreSplitsSignaledReaders.remove(subtaskId);
         assignedSplits.putIfAbsent(subtaskId, new HashSet<>());
+        // In bounded mode, directly hand back splits returned by this subtask on local failover
+        // so rescale + partial failover cannot orphan splits whose assigner mapping differs
+        assignReturnedSplitsToReader(subtaskId);
         // Assign any pending splits to this new reader
         assignPendingSplitsToReader(subtaskId);
         // Notify reader about any splits already known to be read-only so restored readers can finish draining them
@@ -509,6 +520,33 @@ public class AliyunLogSourceEnumerator implements SplitEnumerator<AliyunLogSourc
             LOG.info("Signaling no more splits to reader {} in bounded mode (stop.time={})",
                     subtaskId, stopTimeSec);
             context.signalNoMoreSplits(subtaskId);
+        }
+    }
+
+    private void assignReturnedSplitsToReader(int readerId) {
+        List<AliyunLogSourceSplit> returned = returnedSplitsBySubtask.remove(readerId);
+        if (returned == null || returned.isEmpty()) {
+            return;
+        }
+        Set<AliyunLogSourceSplit> readerSplits = assignedSplits.computeIfAbsent(readerId, k -> new HashSet<>());
+        List<AliyunLogSourceSplit> toAssign = new ArrayList<>(returned.size());
+        for (AliyunLogSourceSplit split : returned) {
+            boolean alreadyAssigned = false;
+            for (Set<AliyunLogSourceSplit> assigned : assignedSplits.values()) {
+                if (assigned.contains(split)) {
+                    alreadyAssigned = true;
+                    break;
+                }
+            }
+            if (!alreadyAssigned) {
+                toAssign.add(split);
+            }
+        }
+        if (!toAssign.isEmpty()) {
+            LOG.info("Reassigning {} returned splits directly to reader {}: {}", toAssign.size(), readerId,
+                    toAssign.stream().map(AliyunLogSourceSplit::splitId).collect(java.util.stream.Collectors.toList()));
+            readerSplits.addAll(toAssign);
+            context.assignSplits(new SplitsAssignment<>(Collections.singletonMap(readerId, toAssign)));
         }
     }
 

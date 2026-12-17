@@ -116,4 +116,13 @@ public class AliyunLogSourceEnumStateSerializerTest {
     public void testUnsupportedVersionThrowsIOException() throws Exception {
         new AliyunLogSourceEnumStateSerializer().deserialize(99, new byte[0]);
     }
+
+    @Test(expected = IOException.class)
+    public void testCorruptOversizedGroupCountThrowsIOExceptionWithoutOOM() throws Exception {
+        byte[] corrupt = new byte[]{
+                0x00, 0x00, 0x00, 0x02, // splitVersion = 2
+                0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF // assignedGroupCount = Integer.MAX_VALUE
+        };
+        new AliyunLogSourceEnumStateSerializer().deserialize(2, corrupt);
+    }
 }

@@ -7,6 +7,7 @@ import com.aliyun.openservices.log.flink.model.MemoryLimiter;
 import com.aliyun.openservices.log.flink.source.AliyunLogSource;
 import com.aliyun.openservices.log.flink.source.deserialization.AliyunLogDeserializationSchema;
 import com.aliyun.openservices.log.flink.source.enumerator.assigner.ModuloSplitAssigner;
+import com.aliyun.openservices.log.flink.source.enumerator.assigner.RoundRobinSplitAssigner;
 import com.aliyun.openservices.log.flink.source.event.ShardReadOnlyEvent;
 import com.aliyun.openservices.log.flink.source.split.AliyunLogSourceSplit;
 import com.aliyun.openservices.log.flink.util.LogClientProxy;
@@ -410,6 +411,117 @@ public class AliyunLogSourceEnumeratorTest {
         assertEquals("mid-0", context.assignedSplits.get(0).getNextCursor());
         // Reader 0 receives a fresh NoMoreSplits signal after restart
         assertEquals(Arrays.asList(0, 1, 2, 0), context.noMoreSplitsSubtasks);
+    }
+
+    @Test
+    public void testBoundedRescaleLocalFailoverModuloDoesNotDropSplit() {
+        long nowSec = System.currentTimeMillis() / 1000L;
+        Properties props = baseProps();
+        props.setProperty(ConfigConstants.STOP_TIME, String.valueOf(nowSec - 600));
+
+        // Restored from p=2 checkpoint with 4 shards, now rescaled to p=3
+        AliyunLogSourceSplit s0 = new AliyunLogSourceSplit(new LogstoreShardMeta("test-store", 0, "readwrite"), "c0", "stop0");
+        AliyunLogSourceSplit s1 = new AliyunLogSourceSplit(new LogstoreShardMeta("test-store", 1, "readwrite"), "c1", "stop1");
+        AliyunLogSourceSplit s2 = new AliyunLogSourceSplit(new LogstoreShardMeta("test-store", 2, "readwrite"), "c2", "stop2");
+        AliyunLogSourceSplit s3 = new AliyunLogSourceSplit(new LogstoreShardMeta("test-store", 3, "readwrite"), "c3", "stop3");
+
+        Map<Integer, Set<AliyunLogSourceSplit>> assignedMap = new HashMap<>();
+        assignedMap.put(0, new HashSet<>(Arrays.asList(s0, s2)));
+        assignedMap.put(1, new HashSet<>(Arrays.asList(s1, s3)));
+
+        AliyunLogSourceEnumState restoredState = new AliyunLogSourceEnumState(assignedMap, Collections.emptyMap());
+        RecordingEnumeratorContext context = new RecordingEnumeratorContext(3);
+        AliyunLogSourceEnumerator enumerator = new AliyunLogSourceEnumerator(
+                context, "test-project", "test-store", "ak", "sk",
+                props, new ModuloSplitAssigner(), restoredState);
+
+        for (int r = 0; r < 3; r++) {
+            context.registerReader(r);
+            enumerator.addReader(r);
+        }
+        assertEquals(Arrays.asList(0, 1, 2), context.noMoreSplitsSubtasks);
+
+        // Local failover of reader 1 which received s2 (2 % 3 == 2 != 1) from Flink operator state
+        context.unregisterReader(1);
+        AliyunLogSourceSplit returnedS2 = new AliyunLogSourceSplit(
+                new LogstoreShardMeta("test-store", 2, "readwrite"), "c2-latest", "stop2");
+        enumerator.addSplitsBack(Collections.singletonList(returnedS2), 1);
+        assertTrue("Healthy readers already signaled NoMoreSplits must not get new splits",
+                context.assignedSplits.isEmpty());
+
+        // Reader 1 restarts -> must directly receive returned s2 before NoMoreSplits
+        context.registerReader(1);
+        enumerator.addReader(1);
+
+        assertEquals(1, context.assignedSplits.size());
+        assertEquals("test-store$2", context.assignedSplits.get(0).splitId());
+        assertEquals("c2-latest", context.assignedSplits.get(0).getNextCursor());
+        assertEquals(Arrays.asList(0, 1, 2, 1), context.noMoreSplitsSubtasks);
+    }
+
+    @Test
+    public void testBoundedRescaleLocalFailoverRoundRobinDoesNotDropSplit() {
+        long nowSec = System.currentTimeMillis() / 1000L;
+        Properties props = baseProps();
+        props.setProperty(ConfigConstants.STOP_TIME, String.valueOf(nowSec - 600));
+
+        // Restored from p=1 checkpoint {0: {s0, s1}}, now rescaled to p=2 with RoundRobinSplitAssigner
+        AliyunLogSourceSplit s0 = new AliyunLogSourceSplit(new LogstoreShardMeta("test-store", 0, "readwrite"), "c0", "stop0");
+        AliyunLogSourceSplit s1 = new AliyunLogSourceSplit(new LogstoreShardMeta("test-store", 1, "readwrite"), "c1", "stop1");
+
+        Map<Integer, Set<AliyunLogSourceSplit>> assignedMap = new HashMap<>();
+        assignedMap.put(0, new HashSet<>(Arrays.asList(s0, s1)));
+
+        AliyunLogSourceEnumState restoredState = new AliyunLogSourceEnumState(assignedMap, Collections.emptyMap());
+        RecordingEnumeratorContext context = new RecordingEnumeratorContext(2);
+        AliyunLogSourceEnumerator enumerator = new AliyunLogSourceEnumerator(
+                context, "test-project", "test-store", "ak", "sk",
+                props, new RoundRobinSplitAssigner(), restoredState);
+
+        context.registerReader(0);
+        enumerator.addReader(0);
+        context.registerReader(1);
+        enumerator.addReader(1);
+        assertEquals(Arrays.asList(0, 1), context.noMoreSplitsSubtasks);
+
+        // Reader 0 fails locally and returns s0 (while s1 still sits in old assignedSplits.get(0))
+        context.unregisterReader(0);
+        AliyunLogSourceSplit returnedS0 = new AliyunLogSourceSplit(
+                new LogstoreShardMeta("test-store", 0, "readwrite"), "c0-latest", "stop0");
+        enumerator.addSplitsBack(Collections.singletonList(returnedS0), 0);
+        assertTrue(context.assignedSplits.isEmpty());
+
+        // Reader 0 restarts -> must directly receive returned s0 before NoMoreSplits
+        context.registerReader(0);
+        enumerator.addReader(0);
+
+        assertEquals(1, context.assignedSplits.size());
+        assertEquals("test-store$0", context.assignedSplits.get(0).splitId());
+        assertEquals("c0-latest", context.assignedSplits.get(0).getNextCursor());
+        assertEquals(Arrays.asList(0, 1, 0), context.noMoreSplitsSubtasks);
+    }
+
+    @Test
+    public void testRestoreWithOnlyEmptyAssignedSetsDoesNotSkipDiscovery() {
+        long nowSec = System.currentTimeMillis() / 1000L;
+        Properties props = baseProps();
+        props.setProperty(ConfigConstants.STOP_TIME, String.valueOf(nowSec - 600));
+
+        // Checkpoint taken when reader 0 was registered ({0: []}) before any splits were discovered
+        Map<Integer, Set<AliyunLogSourceSplit>> emptyAssigned = new HashMap<>();
+        emptyAssigned.put(0, new HashSet<>());
+        AliyunLogSourceEnumState emptyState = new AliyunLogSourceEnumState(emptyAssigned, Collections.emptyMap());
+
+        RecordingEnumeratorContext context = new RecordingEnumeratorContext(1);
+        AliyunLogSourceEnumerator enumerator = new AliyunLogSourceEnumerator(
+                context, "test-project", "test-store", "ak", "sk",
+                props, new ModuloSplitAssigner(), emptyState);
+
+        context.registerReader(0);
+        enumerator.addReader(0);
+        // Must NOT prematurely signal NoMoreSplits because initial discovery has not discovered any splits yet
+        assertTrue("Empty assigned sets must not trigger NoMoreSplits before discovery",
+                context.noMoreSplitsSubtasks.isEmpty());
     }
 
     private static Properties baseProps() {

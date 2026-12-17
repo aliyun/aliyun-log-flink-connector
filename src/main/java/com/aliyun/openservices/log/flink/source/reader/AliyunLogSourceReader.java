@@ -111,6 +111,8 @@ public class AliyunLogSourceReader<T> extends SourceReaderBase<PullLogsResult, T
                     aliyunLogFetcherManager.markSplitAsReadOnly(splitId);
                 }
             }
+        } else {
+            super.handleSourceEvents(sourceEvent);
         }
     }
 

@@ -93,4 +93,10 @@ public class AliyunLogSourceSplitSerializerTest {
         byte[] corrupt = new byte[]{(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFE}; // -2
         new AliyunLogSourceSplitSerializer().deserialize(2, corrupt);
     }
+
+    @Test(expected = IOException.class)
+    public void testCorruptOversizedStringLengthThrowsIOExceptionWithoutOOM() throws Exception {
+        byte[] corrupt = new byte[]{0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}; // Integer.MAX_VALUE
+        new AliyunLogSourceSplitSerializer().deserialize(2, corrupt);
+    }
 }

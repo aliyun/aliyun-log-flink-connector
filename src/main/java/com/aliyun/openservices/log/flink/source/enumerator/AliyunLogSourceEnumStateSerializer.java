@@ -92,12 +92,12 @@ public class AliyunLogSourceEnumStateSerializer implements SimpleVersionedSerial
              DataInputStream in = new DataInputStream(bais)) {
             int splitVersion = in.readInt();
 
-            int assignedGroupCount = readNonNegativeInt(in, "assignedGroupCount");
-            Map<Integer, Set<AliyunLogSourceSplit>> assignedSplits = new HashMap<>(assignedGroupCount);
+            int assignedGroupCount = readBoundedCount(in, "assignedGroupCount");
+            Map<Integer, Set<AliyunLogSourceSplit>> assignedSplits = new HashMap<>();
             for (int i = 0; i < assignedGroupCount; i++) {
                 int readerId = in.readInt();
-                int splitCount = readNonNegativeInt(in, "splitCount");
-                Set<AliyunLogSourceSplit> splits = new HashSet<>(splitCount);
+                int splitCount = readBoundedCount(in, "splitCount");
+                Set<AliyunLogSourceSplit> splits = new HashSet<>();
                 for (int j = 0; j < splitCount; j++) {
                     byte[] splitBytes = readBytes(in);
                     splits.add(splitSerializer.deserialize(splitVersion, splitBytes));
@@ -105,8 +105,8 @@ public class AliyunLogSourceEnumStateSerializer implements SimpleVersionedSerial
                 assignedSplits.put(readerId, splits);
             }
 
-            int pendingCount = readNonNegativeInt(in, "pendingCount");
-            Map<String, AliyunLogSourceSplit> pendingSplits = new HashMap<>(pendingCount);
+            int pendingCount = readBoundedCount(in, "pendingCount");
+            Map<String, AliyunLogSourceSplit> pendingSplits = new HashMap<>();
             for (int i = 0; i < pendingCount; i++) {
                 String splitId = AliyunLogSourceSplitSerializer.readNullableString(in);
                 byte[] splitBytes = readBytes(in);
@@ -117,16 +117,17 @@ public class AliyunLogSourceEnumStateSerializer implements SimpleVersionedSerial
         }
     }
 
-    private static int readNonNegativeInt(DataInputStream in, String fieldName) throws IOException {
+    private static int readBoundedCount(DataInputStream in, String fieldName) throws IOException {
         int value = in.readInt();
-        if (value < 0) {
-            throw new IOException("Corrupt serialized " + fieldName + ": " + value);
+        if (value < 0 || value > in.available()) {
+            throw new IOException("Corrupt serialized " + fieldName + ": " + value
+                    + " (available bytes: " + in.available() + ")");
         }
         return value;
     }
 
     private static byte[] readBytes(DataInputStream in) throws IOException {
-        int len = readNonNegativeInt(in, "splitByteLength");
+        int len = readBoundedCount(in, "splitByteLength");
         byte[] bytes = new byte[len];
         in.readFully(bytes);
         return bytes;
